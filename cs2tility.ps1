@@ -341,7 +341,7 @@ public static class RegionPinger
 [Win32Console]::Hide()
 
 # ---------- Paths / config ----------
-$script:AppVersion = '3.6.2'   # bump this when you publish a new copy to GitHub
+$script:AppVersion = '4.0.0'   # bump this when you publish a new copy to GitHub
 $script:RepoUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/main/cs2tility.ps1'
 $script:IconUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/refs/heads/main/vibrance.ico'
 $script:AppDir     = Join-Path $env:LOCALAPPDATA 'cs2tility'
@@ -397,6 +397,9 @@ $script:PriorityValues = @('Default', 'Idle', 'BelowNormal', 'Normal', 'AboveNor
 
 function Load-Config {
     $cfg = [pscustomobject]@{ TargetLevel = 100; LastPickDir = ''; AutoCheckUpdates = $false; AutoUpdate = $false; AmdEnabled = $true; LogLevel = 'Info'; FirstRunDone = $false; Apps = @() }
+    $cfg | Add-Member -NotePropertyName Tweaks -NotePropertyValue ([pscustomobject]@{ PowerPlan = $false; PointerAccel = $false; LowerBackground = $false; BackgroundApps = 'chrome, msedge, firefox, discord, spotify, onedrive'; SavedPowerScheme = '' })
+    $cfg | Add-Member -NotePropertyName Cs2 -NotePropertyValue ([pscustomobject]@{ LaunchOptions = [string[]]@(); UseFpsMax = $false; FpsMax = 0; Vulkan = $false; ExtraLaunch = ''; AutoexecCmds = [string[]]@(); CustomAutoexec = '' })
+    $cfg | Add-Member -NotePropertyName Network -NotePropertyValue ([pscustomobject]@{ Target = '1.1.1.1' })
     if (Test-Path $script:ConfigPath) {
         try {
             $raw = Get-Content $script:ConfigPath -Raw | ConvertFrom-Json
@@ -411,6 +414,19 @@ function Load-Config {
                 if ($lv) { $cfg.LogLevel = [string]$lv }
             }
             Set-LogLevel $cfg.LogLevel
+            foreach ($secName in @('Tweaks', 'Cs2', 'Network')) {
+                $rawSec = $raw.$secName
+                if (-not $rawSec) { continue }
+                foreach ($prop in @($cfg.$secName.PSObject.Properties)) {
+                    $rv = $rawSec.($prop.Name)
+                    if ($null -eq $rv) { continue }
+                    $cur = $prop.Value
+                    if ($cur -is [bool]) { $cfg.$secName.($prop.Name) = [bool]$rv }
+                    elseif ($cur -is [int]) { $cfg.$secName.($prop.Name) = [int]$rv }
+                    elseif ($cur -is [string[]]) { $cfg.$secName.($prop.Name) = [string[]]@($rv | ForEach-Object { [string]$_ }) }
+                    else { $cfg.$secName.($prop.Name) = [string]$rv }
+                }
+            }
             $loadedApps = @()
             foreach ($item in @($raw.Apps)) {
                 if ($item -and $item.Name) {
@@ -1121,11 +1137,13 @@ function Update-Tooltip {
     if ($text.Length -gt 63) { $text = $text.Substring(0, 63) }
     $script:Tray.Text = $text
     if ($script:StatusLabel) { $script:StatusLabel.Text = "Status: $state   |   Watching $(@($script:Config.Apps).Count) app(s)" }
+    try { Update-ShellStatus } catch { }
 }
 
 function Check-Apps {
     $apps = @($script:Config.Apps)
     $desired = $null   # vibrance % to apply, or $null = stock
+    $gameNow = $false  # true while any watched app is running (drives session tweaks)
 
     if ($apps.Count -gt 0) {
         # Lookup map of configured apps by lowercase process name
@@ -1161,6 +1179,8 @@ function Check-Apps {
                 }
             } catch { } finally { $p.Dispose() }
         }
+
+        $gameNow = ($activePids.Count -gt 0)
 
         # Note closed apps and prune closed PIDs from the tracking dictionaries
         foreach ($seenPid in @($script:SeenPids.Keys)) {
@@ -1207,6 +1227,8 @@ function Check-Apps {
         Set-Vibrance $false
         Update-Tooltip
     }
+
+    try { Update-GameSession $gameNow } catch { Write-Log "Game session error: $($_.Exception.Message)" }
 }
 
 # ---------- Tray icon (created first so the window can reuse it) ----------
@@ -2453,7 +2475,7 @@ $script:StatusLabel.Size = New-Object System.Drawing.Size(840, 20)
 $script:StatusLabel.Location = New-Object System.Drawing.Point(12, 406)
 $script:StatusLabel.Anchor = 'Bottom,Left,Right'
 
-$form.Controls.AddRange(@($list, $lblSlider, $trk, $lblValue, $btnAdd, $btnRemove, $btnEdit, $btnRegions, $btnSettings, $lblHint, $script:StatusLabel))
+# (controls are placed into the sidebar window by Initialize-Shell)
 
 # Debounce: apply + save a moment after the slider stops moving (live preview while the app runs)
 $script:SliderTimer = New-Object System.Windows.Forms.Timer
@@ -2934,6 +2956,9 @@ $form.Add_FormClosing({
 function Exit-App {
     $script:Exiting = $true
     $script:Timer.Stop()
+    try { $script:DashTimer.Stop(); $script:NetTimer.Stop() } catch { }
+    try { if ($script:SysAvailable) { [LatencyMonitor]::Stop() } } catch { }
+    try { Exit-GameSession } catch { }
     $script:SliderTimer.Stop()
     Save-Config
     if ($script:Active) { Set-Vibrance $false; $script:Active = $false }
@@ -3306,6 +3331,1654 @@ function Show-SettingsDialog {
     $script:SettingsDialog = $null
 }
 
+# =====================================================================
+#  v4: full window UI, CS2 tools, gaming tweaks and network monitor
+# =====================================================================
+
+# ---------- Small native helpers: pointer acceleration + latency monitor ----------
+# Compiled separately and inside try/catch: if it fails, only the features that need it are unavailable.
+$script:SysSource = @'
+using System;
+using System.Collections.Generic;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class Win32Sys
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SystemParametersInfo(uint action, uint param, int[] vparam, uint winIni);
+
+    // Mouse acceleration settings: { threshold1, threshold2, acceleration (0 = off) }
+    public static int[] GetMouse()
+    {
+        int[] v = new int[3];
+        if (!SystemParametersInfo(0x0003, 0, v, 0)) return null;
+        return v;
+    }
+
+    // winIni = 0: the change lasts for this Windows session only and is not written to the profile
+    public static bool SetMouse(int[] v)
+    {
+        return SystemParametersInfo(0x0004, 0, v, 0);
+    }
+}
+
+public static class LatencyMonitor
+{
+    static readonly object Gate = new object();
+    static List<int> _samples = new List<int>();
+    static volatile bool _run = false;
+    static int _gen = 0;
+    static string _host = "";
+
+    public static bool Running { get { return _run; } }
+    public static string Host { get { return _host; } }
+
+    public static void Start(string host)
+    {
+        _run = true;
+        int gen = Interlocked.Increment(ref _gen);
+        lock (Gate) { _samples = new List<int>(); }
+        _host = host;
+        Thread t = new Thread(new ParameterizedThreadStart(Loop));
+        t.IsBackground = true;
+        t.Start(new object[] { host, gen });
+    }
+
+    public static void Stop()
+    {
+        _run = false;
+        Interlocked.Increment(ref _gen);
+    }
+
+    static void Loop(object state)
+    {
+        object[] a = (object[])state;
+        string host = (string)a[0];
+        int gen = (int)a[1];
+        Ping ping = new Ping();
+        try
+        {
+            while (_run && gen == _gen)
+            {
+                int v = -1;
+                try
+                {
+                    PingReply r = ping.Send(host, 1000);
+                    if (r != null && r.Status == IPStatus.Success) v = (int)r.RoundtripTime;
+                }
+                catch (Exception) { }
+                lock (Gate)
+                {
+                    if (gen == _gen)
+                    {
+                        _samples.Add(v);
+                        if (_samples.Count > 600) _samples.RemoveAt(0);
+                    }
+                }
+                int slept = 0;
+                while (slept < 1000 && _run && gen == _gen) { Thread.Sleep(100); slept += 100; }
+            }
+        }
+        finally { ping.Dispose(); }
+    }
+
+    public static int[] Samples()
+    {
+        lock (Gate) { return _samples.ToArray(); }
+    }
+}
+'@
+
+$script:SysAvailable = $false
+try {
+    Add-Type -Language CSharp -TypeDefinition $script:SysSource -ErrorAction Stop
+    $script:SysAvailable = $true
+} catch {
+    Write-Log "Extra helpers could not be loaded (pointer setting and latency monitor are unavailable): $($_.Exception.Message)"
+}
+
+# ---------- Registry helpers ----------
+function Get-RegValue([string]$Path, [string]$Name) {
+    try { return (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
+}
+function Set-RegValue([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') {
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+function Remove-RegValue([string]$Path, [string]$Name) {
+    try { Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop } catch { }
+}
+
+# ---------- Windows gaming settings (per user, no administrator rights needed) ----------
+$script:RegGameBar = 'HKCU:\Software\Microsoft\GameBar'
+$script:RegGcs     = 'HKCU:\System\GameConfigStore'
+$script:RegDvr     = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR'
+$script:RegGpu     = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+$script:RegLayers  = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+$script:FsoToken   = 'DISABLEDXMAXIMIZEDWINDOWEDMODE'
+
+function Get-GameModeState {
+    $v = Get-RegValue $script:RegGameBar 'AutoGameModeEnabled'
+    return ($null -eq $v -or [int]$v -ne 0)
+}
+function Set-GameModeState([bool]$On) {
+    Set-RegValue $script:RegGameBar 'AutoGameModeEnabled' ([int]$On)
+    Write-Log "Windows Game Mode set to $On."
+}
+
+# "Off" = background recording and Game Bar capture disabled; untick = the Windows default (values removed)
+function Get-DvrOffState {
+    $a = Get-RegValue $script:RegGcs 'GameDVR_Enabled'
+    $b = Get-RegValue $script:RegDvr 'AppCaptureEnabled'
+    return (($null -ne $a) -and ([int]$a -eq 0) -and ($null -ne $b) -and ([int]$b -eq 0))
+}
+function Set-DvrOffState([bool]$Off) {
+    if ($Off) {
+        Set-RegValue $script:RegGcs 'GameDVR_Enabled' 0
+        Set-RegValue $script:RegDvr 'AppCaptureEnabled' 0
+    } else {
+        Remove-RegValue $script:RegGcs 'GameDVR_Enabled'
+        Remove-RegValue $script:RegDvr 'AppCaptureEnabled'
+    }
+    Write-Log "Game DVR / background capture off = $Off."
+}
+
+function Get-GpuPrefState([string]$Exe) {
+    if (-not $Exe) { return $false }
+    return ([string](Get-RegValue $script:RegGpu $Exe) -match 'GpuPreference=2')
+}
+function Set-GpuPrefState([string]$Exe, [bool]$On) {
+    if ($On) { Set-RegValue $script:RegGpu $Exe 'GpuPreference=2;' 'String' }
+    else { Remove-RegValue $script:RegGpu $Exe }
+    Write-Log "High-performance GPU preference for $Exe = $On."
+}
+
+function Get-FsoState([string]$Exe) {
+    if (-not $Exe) { return $false }
+    return ([string](Get-RegValue $script:RegLayers $Exe) -match $script:FsoToken)
+}
+function Set-FsoState([string]$Exe, [bool]$Disable) {
+    $existing = [string](Get-RegValue $script:RegLayers $Exe)
+    $tokens = @($existing -split '\s+' | Where-Object { $_ -and $_ -ne '~' -and $_ -ne $script:FsoToken })
+    if ($Disable) { $tokens += $script:FsoToken }
+    if ($tokens.Count -gt 0) { Set-RegValue $script:RegLayers $Exe ('~ ' + ($tokens -join ' ')) 'String' }
+    else { Remove-RegValue $script:RegLayers $Exe }
+    Write-Log "Fullscreen optimizations disabled for $Exe = $Disable."
+}
+
+# ---------- Game session tweaks (applied while a watched app runs, restored afterwards) ----------
+$script:InSession  = $false
+$script:SavedMouse = $null
+$script:BgOriginal = @{}
+$script:HighPerfGuids = @('e9a42b02-d5df-448d-aa00-03f14749eb61', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c')   # Ultimate, High performance
+
+function Get-ActivePowerScheme {
+    try {
+        $out = (& powercfg.exe /getactivescheme 2>$null) -join ' '
+        $m = [regex]::Match($out, '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+        if ($m.Success) { return $m.Value.ToLowerInvariant() }
+    } catch { }
+    return $null
+}
+
+function Find-HighPerformanceScheme {
+    try {
+        $out = (& powercfg.exe /list 2>$null) -join "`n"
+        $all = @([regex]::Matches($out, '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}') | ForEach-Object { $_.Value.ToLowerInvariant() })
+        foreach ($g in $script:HighPerfGuids) { if ($all -contains $g) { return $g } }
+    } catch { }
+    return $null
+}
+
+function Apply-BackgroundPriority {
+    $t = $script:Config.Tweaks
+    if (-not [bool]$t.LowerBackground) { return }
+    $skip = @('cs2', 'cs2tility', 'powershell', 'pwsh', 'explorer', 'system', 'csrss', 'dwm', 'winlogon', 'services', 'lsass', 'steam', 'steamwebhelper')
+    $watched = @{}
+    foreach ($a in @($script:Config.Apps)) { $watched[([string]$a.Name).ToLowerInvariant()] = $true }
+    foreach ($n in @(([string]$t.BackgroundApps) -split '[,;\r\n]+')) {
+        $name = ($n.Trim()) -replace '\.exe$', ''
+        if (-not $name -or $name -notmatch '^[A-Za-z0-9 _.\-]+$') { continue }
+        $lower = $name.ToLowerInvariant()
+        if ($watched.ContainsKey($lower) -or ($skip -contains $lower)) { continue }
+        foreach ($p in [System.Diagnostics.Process]::GetProcessesByName($name)) {
+            try {
+                if (-not $script:BgOriginal.ContainsKey($p.Id) -and $p.PriorityClass -eq [System.Diagnostics.ProcessPriorityClass]::Normal) {
+                    $script:BgOriginal[$p.Id] = [string]$p.PriorityClass
+                    $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
+                    Write-Log "Lowered priority of $name.exe (PID $($p.Id)) to BelowNormal." 'Debug'
+                }
+            } catch { } finally { $p.Dispose() }
+        }
+    }
+}
+
+function Enter-GameSession {
+    $t = $script:Config.Tweaks
+    $script:InSession = $true
+    Write-Log 'Game session started.'
+
+    if ([bool]$t.PowerPlan) {
+        $target = Find-HighPerformanceScheme
+        if (-not $target) {
+            Write-LogOnce 'noplan' 'No High/Ultimate performance power plan exists on this PC; the power plan switch was skipped.'
+        } else {
+            $cur = Get-ActivePowerScheme
+            if ($cur -and $cur -ne $target) {
+                if (-not $t.SavedPowerScheme) { $t.SavedPowerScheme = $cur; Save-Config }
+                & powercfg.exe /setactive $target 2>$null | Out-Null
+                Write-Log "Power plan switched to $target (was $cur)."
+            }
+        }
+    }
+
+    if ([bool]$t.PointerAccel -and $script:SysAvailable) {
+        try {
+            $m = [Win32Sys]::GetMouse()
+            if ($m -and $m.Length -ge 3 -and $m[2] -ne 0) {
+                $script:SavedMouse = [int[]]$m
+                [void][Win32Sys]::SetMouse([int[]]@(0, 0, 0))
+                Write-Log 'Pointer acceleration turned off for the game session.'
+            }
+        } catch { Write-Log "Pointer acceleration change failed: $($_.Exception.Message)" }
+    }
+
+    Apply-BackgroundPriority
+}
+
+function Exit-GameSession {
+    $t = $script:Config.Tweaks
+    $was = $script:InSession
+    $script:InSession = $false
+
+    if ($t.SavedPowerScheme) {
+        $saved = [string]$t.SavedPowerScheme
+        try {
+            & powercfg.exe /setactive $saved 2>$null | Out-Null
+            Write-Log "Power plan restored ($saved)."
+        } catch { Write-Log "Power plan restore failed: $($_.Exception.Message)" }
+        $t.SavedPowerScheme = ''
+        Save-Config
+    }
+
+    if ($script:SavedMouse -and $script:SysAvailable) {
+        try {
+            [void][Win32Sys]::SetMouse([int[]]$script:SavedMouse)
+            Write-Log 'Pointer acceleration restored.'
+        } catch { Write-Log "Pointer acceleration restore failed: $($_.Exception.Message)" }
+    }
+    $script:SavedMouse = $null
+
+    foreach ($id in @($script:BgOriginal.Keys)) {
+        try {
+            $p = [System.Diagnostics.Process]::GetProcessById([int]$id)
+            $p.PriorityClass = [System.Enum]::Parse([System.Diagnostics.ProcessPriorityClass], [string]$script:BgOriginal[$id])
+            $p.Dispose()
+        } catch { }
+    }
+    $script:BgOriginal = @{}
+
+    if ($was) { Write-Log 'Game session ended; session tweaks restored.' }
+}
+
+# Called from Check-Apps on every poll with "is any watched app running?"
+function Update-GameSession([bool]$Running) {
+    if ($Running) {
+        if (-not $script:InSession) { Enter-GameSession } else { Apply-BackgroundPriority }
+    } elseif ($script:InSession -or $script:Config.Tweaks.SavedPowerScheme -or $script:SavedMouse) {
+        Exit-GameSession
+    }
+}
+
+# Re-evaluate right away after the user changes a session option while a game is running
+function Restart-GameSession {
+    if ($script:InSession) {
+        Exit-GameSession
+        Enter-GameSession
+    }
+}
+
+# ---------- Steam / CS2 locations ----------
+function Get-Cs2Layout {
+    $dir = $null
+    try { $dir = Find-CS2Folder } catch { }
+    $r = @{ Win64 = $dir; Exe = $null; Game = $null; Csgo = $null; Cfg = $null }
+    if ($dir) {
+        $r.Exe = Join-Path $dir 'cs2.exe'
+        $game = [System.IO.Path]::GetFullPath((Join-Path $dir '..\..'))
+        $r.Game = $game
+        $r.Csgo = Join-Path $game 'csgo'
+        $r.Cfg = Join-Path $r.Csgo 'cfg'
+    }
+    return $r
+}
+
+function Get-SteamRoot {
+    foreach ($k in @(
+        @{ Key = 'HKCU:\Software\Valve\Steam';             Val = 'SteamPath' },
+        @{ Key = 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam'; Val = 'InstallPath' }
+    )) {
+        try {
+            $v = (Get-ItemProperty -Path $k.Key -Name $k.Val -ErrorAction Stop).($k.Val)
+            if ($v) {
+                $p = ([string]$v) -replace '/', '\'
+                if (Test-Path $p) { return $p }
+            }
+        } catch { }
+    }
+    $pf = Join-Path ${env:ProgramFiles(x86)} 'Steam'
+    if (Test-Path $pf) { return $pf }
+    return $null
+}
+
+# Steam accounts on this PC that have CS2 settings (most recently used first)
+function Get-SteamAccounts {
+    $root = Get-SteamRoot
+    $list = @()
+    if (-not $root) { return $list }
+    $ud = Join-Path $root 'userdata'
+    if (-not (Test-Path $ud)) { return $list }
+    foreach ($d in @(Get-ChildItem -Path $ud -Directory -ErrorAction SilentlyContinue)) {
+        $g = Join-Path $d.FullName '730'
+        if (-not (Test-Path $g)) { continue }
+        $local = Join-Path $g 'local'
+        $remote = Join-Path $g 'remote'
+        $stamp = $d.LastWriteTime
+        foreach ($probe in @((Join-Path $local 'cfg'), (Join-Path $remote 'cfg'))) {
+            if (Test-Path $probe) {
+                $t = (Get-Item $probe).LastWriteTime
+                if ($t -gt $stamp) { $stamp = $t }
+            }
+        }
+        $list += [pscustomobject]@{ Id = $d.Name; Local = $local; Remote = $remote; Last = $stamp }
+    }
+    return @($list | Sort-Object Last -Descending)
+}
+
+# ---------- CS2 settings backup / restore ----------
+function Get-BackupDir {
+    $dir = Join-Path $script:AppDir 'backups'
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return $dir
+}
+
+function Get-Cs2BackupMap($Account, $Layout) {
+    $maps = @(
+        @{ Rel = 'local\cfg';               Path = (Join-Path $Account.Local 'cfg') },
+        @{ Rel = 'local\cs2_video.txt';     Path = (Join-Path $Account.Local 'cs2_video.txt') },
+        @{ Rel = 'local\cs2_video.txt.bak'; Path = (Join-Path $Account.Local 'cs2_video.txt.bak') },
+        @{ Rel = 'remote\cfg';              Path = (Join-Path $Account.Remote 'cfg') }
+    )
+    if ($Layout.Cfg) { $maps += @{ Rel = 'game_cfg\autoexec.cfg'; Path = (Join-Path $Layout.Cfg 'autoexec.cfg') } }
+    return $maps
+}
+
+function New-Cs2Backup([string]$AccountId, [string]$Tag = '') {
+    $acc = @(Get-SteamAccounts) | Where-Object { $_.Id -eq $AccountId } | Select-Object -First 1
+    if (-not $acc) { throw 'The Steam account folder for CS2 was not found.' }
+    $layout = Get-Cs2Layout
+    $stage = Join-Path ([System.IO.Path]::GetTempPath()) ('cs2tility_bk_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    try {
+        $n = 0
+        foreach ($m in @(Get-Cs2BackupMap $acc $layout)) {
+            if (-not (Test-Path -LiteralPath $m.Path)) { continue }
+            $dst = Join-Path $stage $m.Rel
+            $parent = Split-Path $dst
+            if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+            Copy-Item -LiteralPath $m.Path -Destination $dst -Recurse -Force
+            $n++
+        }
+        if ($n -eq 0) { throw 'No CS2 settings files were found to back up.' }
+        $suffix = if ($Tag) { '_' + $Tag } else { '' }
+        $zip = Join-Path (Get-BackupDir) ('cs2_settings_{0}_{1}{2}.zip' -f $AccountId, (Get-Date -Format 'yyyyMMdd_HHmmss'), $suffix)
+        Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+        Write-Log "CS2 settings backed up to $zip ($n item(s))."
+        return $zip
+    } finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Restore-Cs2Backup([string]$ZipPath, [string]$AccountId) {
+    $acc = @(Get-SteamAccounts) | Where-Object { $_.Id -eq $AccountId } | Select-Object -First 1
+    if (-not $acc) { throw 'The Steam account folder for CS2 was not found.' }
+    $layout = Get-Cs2Layout
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('cs2tility_rs_' + [guid]::NewGuid().ToString('N'))
+    try {
+        Expand-Archive -LiteralPath $ZipPath -DestinationPath $tmp -Force
+        $n = 0
+        foreach ($m in @(Get-Cs2BackupMap $acc $layout)) {
+            $src = Join-Path $tmp $m.Rel
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            $item = Get-Item -LiteralPath $src
+            if ($item.PSIsContainer) {
+                if (-not (Test-Path $m.Path)) { New-Item -ItemType Directory -Path $m.Path -Force | Out-Null }
+                Copy-Item -Path (Join-Path $src '*') -Destination $m.Path -Recurse -Force
+            } else {
+                $parent = Split-Path $m.Path
+                if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+                Copy-Item -LiteralPath $src -Destination $m.Path -Force
+            }
+            $n++
+        }
+        if ($n -eq 0) { throw 'The backup file does not contain CS2 settings.' }
+        Write-Log "CS2 settings restored from $ZipPath ($n item(s))."
+        return $n
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------- CS2 launch options + autoexec data ----------
+# Only options that are reported to work in CS2 today. CS:GO-era -novid, -tickrate and -freq are ignored by CS2.
+$script:LaunchDefs = @(
+    @{ Key = 'console';  Text = '-console';                     Desc = 'Open the developer console from the start.' },
+    @{ Key = 'high';     Text = '-high';                        Desc = 'Ask Windows for high CPU priority (the Apps page can do the same).' },
+    @{ Key = 'nojoy';    Text = '-nojoy';                       Desc = 'Skip joystick/gamepad support.' },
+    @{ Key = 'thirdp';   Text = '-allow_third_party_software';  Desc = 'Needed for overlays such as GeForce Overlay or the Adrenalin HUD.' },
+    @{ Key = 'softpart'; Text = '-softparticlesdefaultoff';     Desc = 'Turn soft particles off by default.' },
+    @{ Key = 'exec';     Text = '+exec autoexec';               Desc = 'Run autoexec.cfg at startup (only if yours is not loading by itself).' }
+)
+
+$script:AutoexecPresets = @(
+    @{ Cmd = 'fps_max 0';                                      Desc = 'Remove the FPS cap (also turn VSync off in the video settings).' },
+    @{ Cmd = 'cl_showfps 1';                                   Desc = 'Show the FPS counter (2 adds frame time).' },
+    @{ Cmd = 'cl_hud_telemetry_ping_show 2';                   Desc = 'Always show ping (0 = never, 1 = only when poor, 2 = always).' },
+    @{ Cmd = 'cl_hud_telemetry_frametime_show 2';              Desc = 'Always show frame time.' },
+    @{ Cmd = 'cl_hud_telemetry_net_misdelivery_show 1';        Desc = 'Warn when packets are lost or delivered late.' },
+    @{ Cmd = 'cl_hud_telemetry_serverrecvmargin_graph_show 1'; Desc = 'Show the server receive margin graph (connection stability).' },
+    @{ Cmd = 'rate 786432';                                    Desc = 'Network bandwidth "Unrestricted" (same as the in-game option).' },
+    @{ Cmd = 'snd_mute_losefocus 0';                           Desc = 'Keep game audio when you alt-tab.' },
+    @{ Cmd = 'cl_disable_ragdolls 1';                          Desc = 'Disable ragdoll animation (small FPS gain).' },
+    @{ Cmd = 'host_writeconfig';                               Desc = 'Save settings to disk (always kept as the last line).' }
+)
+# ---------- Theme and UI helpers ----------
+function New-Color([string]$Hex) { return [System.Drawing.ColorTranslator]::FromHtml($Hex) }
+
+$script:C = @{
+    Nav        = (New-Color '#12151C')
+    NavHover   = (New-Color '#1C212B')
+    NavSel     = (New-Color '#262D3A')
+    NavText    = (New-Color '#B7C0CD')
+    Accent     = (New-Color '#FF9A1F')
+    AccentDark = (New-Color '#E3840A')
+    AccentText = (New-Color '#1B1200')
+    Content    = (New-Color '#F2F4F7')
+    Card       = (New-Color '#FFFFFF')
+    Border     = (New-Color '#DCE0E6')
+    Text       = (New-Color '#1B2430')
+    Muted      = (New-Color '#667085')
+    Good       = (New-Color '#1E9E55')
+    Warn       = (New-Color '#C77F00')
+    Bad        = (New-Color '#C8303B')
+    Footer     = (New-Color '#E6E9EE')
+}
+
+$script:Ui = @{}          # named controls
+$script:Pages = @{}       # page name -> panel
+$script:PageOnShow = @{}  # page name -> scriptblock run when the page is shown
+$script:NavButtons = @{}
+$script:CurrentPage = $null
+$script:ShellReady = $false
+
+function New-UiFont([float]$Size = 9.5, [bool]$Bold = $false, [string]$Family = 'Segoe UI') {
+    $style = if ($Bold) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }
+    return (New-Object System.Drawing.Font($Family, [single]$Size, $style))
+}
+
+function New-UiLabel([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, [float]$Size = 9.5, [bool]$Bold = $false, $Color = $null) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $false
+    $l.Text = $Text
+    $l.SetBounds($X, $Y, $W, $H)
+    $l.Font = New-UiFont $Size $Bold
+    $l.ForeColor = $(if ($Color) { $Color } else { $script:C.Text })
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    return $l
+}
+
+function Set-UiButtonStyle($b, [bool]$Primary = $false) {
+    $b.FlatStyle = 'Flat'
+    $b.UseVisualStyleBackColor = $false
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $b.Font = New-UiFont 9.5 $false
+    if ($Primary) {
+        $b.BackColor = $script:C.Accent
+        $b.ForeColor = $script:C.AccentText
+        $b.FlatAppearance.BorderSize = 0
+        $b.FlatAppearance.MouseOverBackColor = $script:C.AccentDark
+    } else {
+        $b.BackColor = [System.Drawing.Color]::White
+        $b.ForeColor = $script:C.Text
+        $b.FlatAppearance.BorderSize = 1
+        $b.FlatAppearance.BorderColor = $script:C.Border
+        $b.FlatAppearance.MouseOverBackColor = (New-Color '#EEF1F5')
+    }
+}
+
+function New-UiButton([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H = 32, [bool]$Primary = $false) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $Text
+    $b.SetBounds($X, $Y, $W, $H)
+    Set-UiButtonStyle $b $Primary
+    return $b
+}
+
+function New-UiCheck([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H = 24) {
+    $c = New-Object System.Windows.Forms.CheckBox
+    $c.AutoSize = $false
+    $c.Text = $Text
+    $c.SetBounds($X, $Y, $W, $H)
+    $c.Font = New-UiFont 9.5 $false
+    $c.ForeColor = $script:C.Text
+    $c.BackColor = [System.Drawing.Color]::Transparent
+    $c.Cursor = [System.Windows.Forms.Cursors]::Hand
+    return $c
+}
+
+function New-UiCard([string]$Title, [int]$X, [int]$Y, [int]$W, [int]$H) {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.SetBounds($X, $Y, $W, $H)
+    $p.BackColor = $script:C.Card
+    $p.Anchor = 'Top,Left,Right'
+    $p.Add_Paint({
+        param($s, $e)
+        $pen = New-Object System.Drawing.Pen($script:C.Border)
+        $e.Graphics.DrawRectangle($pen, 0, 0, ($s.Width - 1), ($s.Height - 1))
+        $pen.Dispose()
+    })
+    $p.Add_Resize({ param($s, $e) $s.Invalidate() })
+    if ($Title) {
+        $t = New-UiLabel $Title 16 12 ($W - 32) 24 11 $true
+        $t.Anchor = 'Top,Left,Right'
+        $p.Controls.Add($t)
+    }
+    return $p
+}
+
+function New-UiPage([string]$Name, [bool]$Scroll = $true) {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Size = $script:UiHost.ClientSize
+    $p.BackColor = $script:C.Content
+    $p.AutoScroll = $Scroll
+    $p.Visible = $false
+    $script:UiHost.Controls.Add($p)
+    $p.Dock = 'Fill'
+    $script:Pages[$Name] = $p
+    return $p
+}
+
+function Set-DoubleBuffered($Control) {
+    try {
+        $Control.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($Control, $true, $null)
+    } catch { }
+}
+
+function Open-Folder([string]$Path) {
+    try {
+        if ($Path -and (Test-Path $Path)) { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $Path) }
+        else { [void][System.Windows.Forms.MessageBox]::Show($form, "That folder was not found:`n$Path", 'cs2tility') }
+    } catch { Write-Log "Could not open $Path : $($_.Exception.Message)" }
+}
+
+function Show-Info([string]$Text, [string]$Title = 'cs2tility') {
+    [void][System.Windows.Forms.MessageBox]::Show($form, $Text, $Title)
+}
+
+# ---------- Shell: sidebar, header, pages ----------
+$script:PageInfo = @{
+    Dashboard = @{ Title = 'Dashboard';        Sub = 'What cs2tility is doing right now.' }
+    Apps      = @{ Title = 'Apps';             Sub = 'Programs to watch: vibrance, CPU cores and priority per app.' }
+    CS2       = @{ Title = 'Counter-Strike 2'; Sub = 'Launch options, autoexec.cfg, folders and settings backup.' }
+    Tweaks    = @{ Title = 'Tweaks';           Sub = 'Well-known Windows gaming tweaks. Everything here can be undone.' }
+    Network   = @{ Title = 'Network';          Sub = 'Live latency, jitter and packet loss.' }
+    Regions   = @{ Title = 'Regions';          Sub = 'Choose which Valve datacenters CS2 may use.' }
+    Logs      = @{ Title = 'Logs';             Sub = 'What cs2tility has been doing.' }
+    About     = @{ Title = 'About';            Sub = '' }
+}
+$script:NavOrder = @('Dashboard', 'Apps', 'CS2', 'Tweaks', 'Network', 'Regions', 'Logs', 'Settings', 'About')
+
+function Show-Page([string]$Name) {
+    if (-not $script:Pages.ContainsKey($Name)) { return }
+    foreach ($k in @($script:Pages.Keys)) { $script:Pages[$k].Visible = ($k -eq $Name) }
+    $script:CurrentPage = $Name
+    foreach ($k in @($script:NavButtons.Keys)) {
+        $b = $script:NavButtons[$k]
+        if ($k -eq $Name) {
+            $b.BackColor = $script:C.NavSel
+            $b.ForeColor = [System.Drawing.Color]::White
+            $script:UiNavBar.Top = $b.Top
+            $script:UiNavBar.Visible = $true
+        } else {
+            $b.BackColor = $script:C.Nav
+            $b.ForeColor = $script:C.NavText
+        }
+    }
+    $info = $script:PageInfo[$Name]
+    if ($info) {
+        $script:Ui.HdrTitle.Text = $info.Title
+        $script:Ui.HdrSub.Text = $info.Sub
+    }
+    if ($script:PageOnShow.ContainsKey($Name)) {
+        try { & $script:PageOnShow[$Name] } catch { Write-Log "Page '$Name' refresh failed: $($_.Exception.Message)" }
+    }
+}
+
+function Update-ShellStatus {
+    if (-not $script:ShellReady) { return }
+    $pill = $script:Ui.Pill
+    if ($script:Active -and $null -ne $script:AppliedLevel) {
+        $pill.Text = "  Vibrance active: $($script:AppliedLevel)%"
+        $pill.BackColor = $script:C.Good
+        $pill.ForeColor = [System.Drawing.Color]::White
+    } else {
+        $pill.Text = '  Stock settings'
+        $pill.BackColor = (New-Color '#D5DAE2')
+        $pill.ForeColor = $script:C.Text
+    }
+    if ($script:CurrentPage -eq 'Dashboard') { try { Update-Dashboard } catch { } }
+}
+
+function Initialize-Shell {
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $W = [Math]::Min(1160, $wa.Width - 40)
+    $H = [Math]::Min(780, $wa.Height - 40)
+    $navW = 208
+    $hdrH = 72
+    $ftrH = 28
+
+    $form.Text = "cs2tility v$($script:AppVersion)"
+    $form.Font = New-UiFont 9.5 $false
+    $form.BackColor = $script:C.Content
+    $form.ClientSize = New-Object System.Drawing.Size($W, $H)
+    $minW = [Math]::Min(980, $W)
+    $minH = [Math]::Min(640, $H)
+    $form.MinimumSize = New-Object System.Drawing.Size($minW, $minH)
+
+    # --- sidebar ---
+    $nav = New-Object System.Windows.Forms.Panel
+    $nav.SetBounds(0, 0, $navW, ($H - $ftrH))
+    $nav.BackColor = $script:C.Nav
+    $nav.Anchor = 'Top,Bottom,Left'
+
+    $pic = New-Object System.Windows.Forms.PictureBox
+    $pic.SetBounds(18, 20, 36, 36)
+    $pic.SizeMode = 'Zoom'
+    $pic.BackColor = [System.Drawing.Color]::Transparent
+    try { $pic.Image = $script:Tray.Icon.ToBitmap() } catch { }
+    $nav.Controls.Add($pic)
+    $t1 = New-UiLabel 'cs2tility' 62 18 130 26 15 $true ([System.Drawing.Color]::White)
+    $t2 = New-UiLabel "v$($script:AppVersion)" 64 44 130 18 8.5 $false (New-Color '#7F8A9B')
+    $nav.Controls.AddRange(@($t1, $t2))
+
+    $script:UiNavBar = New-Object System.Windows.Forms.Panel
+    $script:UiNavBar.SetBounds(0, 0, 4, 42)
+    $script:UiNavBar.BackColor = $script:C.Accent
+    $script:UiNavBar.Visible = $false
+
+    $y = 90
+    foreach ($key in $script:NavOrder) {
+        $label = switch ($key) { 'CS2' { 'Counter-Strike 2' } default { $key } }
+        $b = New-Object System.Windows.Forms.Button
+        $b.SetBounds(0, $y, $navW, 42)
+        $b.Text = '    ' + $label
+        $b.Tag = $key
+        $b.TextAlign = 'MiddleLeft'
+        $b.FlatStyle = 'Flat'
+        $b.UseVisualStyleBackColor = $false
+        $b.FlatAppearance.BorderSize = 0
+        $b.FlatAppearance.MouseOverBackColor = $script:C.NavHover
+        $b.FlatAppearance.MouseDownBackColor = $script:C.NavSel
+        $b.BackColor = $script:C.Nav
+        $b.ForeColor = $script:C.NavText
+        $b.Font = New-UiFont 10 $false
+        $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $b.Add_Click({
+            param($s, $e)
+            $k = [string]$s.Tag
+            if ($k -eq 'Settings') { try { Show-SettingsDialog } catch { Write-Log "Settings error: $($_.Exception.Message)" } }
+            else { Show-Page $k }
+        })
+        $nav.Controls.Add($b)
+        $script:NavButtons[$key] = $b
+        $y += 44
+    }
+    $nav.Controls.Add($script:UiNavBar)
+    $script:UiNavBar.BringToFront()
+    $script:NavButtons.Remove('Settings')   # Settings opens a dialog and is never the "current" page
+
+    # --- header ---
+    $hdr = New-Object System.Windows.Forms.Panel
+    $hdr.SetBounds($navW, 0, ($W - $navW), $hdrH)
+    $hdr.BackColor = $script:C.Content
+    $hdr.Anchor = 'Top,Left,Right'
+    $script:Ui.HdrTitle = New-UiLabel '' 24 12 520 32 18 $true
+    $script:Ui.HdrSub = New-UiLabel '' 26 46 640 20 9.5 $false $script:C.Muted
+    $pill = New-UiLabel '' ($W - $navW - 262) 22 240 30 9.5 $true
+    $pill.TextAlign = 'MiddleLeft'
+    $pill.Anchor = 'Top,Right'
+    $pill.BackColor = (New-Color '#D5DAE2')
+    $script:Ui.Pill = $pill
+    $hdr.Controls.AddRange(@($script:Ui.HdrTitle, $script:Ui.HdrSub, $pill))
+
+    # --- footer (status line) ---
+    $ftr = New-Object System.Windows.Forms.Panel
+    $ftr.SetBounds(0, ($H - $ftrH), $W, $ftrH)
+    $ftr.BackColor = $script:C.Footer
+    $ftr.Anchor = 'Bottom,Left,Right'
+    $script:StatusLabel.SetBounds(14, 5, ($W - 28), 20)
+    $script:StatusLabel.Font = New-UiFont 9 $false
+    $script:StatusLabel.ForeColor = $script:C.Muted
+    $script:StatusLabel.BackColor = [System.Drawing.Color]::Transparent
+    $script:StatusLabel.Anchor = 'Top,Left,Right'
+    $ftr.Controls.Add($script:StatusLabel)
+
+    # --- content area ---
+    $script:UiHost = New-Object System.Windows.Forms.Panel
+    $script:UiHost.SetBounds($navW, $hdrH, ($W - $navW), ($H - $hdrH - $ftrH))
+    $script:UiHost.BackColor = $script:C.Content
+    $script:UiHost.Anchor = 'Top,Bottom,Left,Right'
+
+    $form.Controls.AddRange(@($script:UiHost, $hdr, $nav, $ftr))
+
+    foreach ($builder in @('Build-DashboardPage', 'Build-AppsPage', 'Build-Cs2Page', 'Build-TweaksPage', 'Build-NetworkPage', 'Build-RegionsPage', 'Build-LogsPage', 'Build-AboutPage')) {
+        try { & $builder } catch { Write-Log "UI page failed ($builder): $($_.Exception.Message)" }
+    }
+
+    $script:ShellReady = $true
+    Show-Page 'Dashboard'
+    Update-ShellStatus
+}
+
+# ---------- Dashboard ----------
+$script:CpuPrev = @{}
+$script:GpuSummaryCache = $null
+$script:DashBlocks = $null
+$script:DashTick = 0
+
+function Get-GpuSummary {
+    if ($null -ne $script:GpuSummaryCache) { return $script:GpuSummaryCache }
+    $names = @()
+    try {
+        $names = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
+    } catch { }
+    $parts = @()
+    $nv = @($names | Where-Object { $_ -match 'NVIDIA' })
+    if ($nv.Count -gt 0) { $parts += $nv[0] }
+    if ($script:AmdAvailable -and $script:AmdGpuName) { $parts += $script:AmdGpuName }
+    if ($parts.Count -eq 0 -and $names.Count -gt 0) { $parts += $names[0] }
+    $script:GpuSummaryCache = ($parts -join ' + ')
+    return $script:GpuSummaryCache
+}
+
+function Get-LatencyStats([int[]]$Samples) {
+    $ok = @($Samples | Where-Object { $_ -ge 0 })
+    $r = @{ Count = $Samples.Count; Ok = $ok.Count; Current = $null; Avg = $null; Min = $null; Max = $null; Jitter = $null; Loss = $null }
+    if ($Samples.Count -gt 0) {
+        $last = $Samples[$Samples.Count - 1]
+        $r.Current = $last
+        $r.Loss = [Math]::Round(100.0 * ($Samples.Count - $ok.Count) / $Samples.Count, 1)
+    }
+    if ($ok.Count -gt 0) {
+        $m = $ok | Measure-Object -Average -Minimum -Maximum
+        $r.Avg = [Math]::Round($m.Average, 1)
+        $r.Min = [int]$m.Minimum
+        $r.Max = [int]$m.Maximum
+        if ($ok.Count -gt 1) {
+            $sum = 0.0
+            for ($i = 1; $i -lt $ok.Count; $i++) { $sum += [Math]::Abs($ok[$i] - $ok[$i - 1]) }
+            $r.Jitter = [Math]::Round($sum / ($ok.Count - 1), 1)
+        } else { $r.Jitter = 0 }
+    }
+    return $r
+}
+
+function Build-DashboardPage {
+    $page = New-UiPage 'Dashboard'
+    $U = $script:Ui
+
+    $tiles = @(
+        @{ Key = 'Vib'; Title = 'VIBRANCE' },
+        @{ Key = 'Lat'; Title = 'LATENCY' },
+        @{ Key = 'Blk'; Title = 'REGION BLOCKS' },
+        @{ Key = 'Ses'; Title = 'GAME SESSION' }
+    )
+    $tileW = 212
+    $i = 0
+    foreach ($t in $tiles) {
+        $card = New-UiCard '' (24 + $i * ($tileW + 12)) 16 $tileW 116
+        $card.Anchor = 'Top,Left'
+        $cap = New-UiLabel $t.Title 14 12 ($tileW - 28) 18 8 $true $script:C.Muted
+        $big = New-UiLabel '-' 14 32 ($tileW - 28) 40 22 $true
+        $sub = New-UiLabel '' 14 76 ($tileW - 28) 34 8.5 $false $script:C.Muted
+        $card.Controls.AddRange(@($cap, $big, $sub))
+        $page.Controls.Add($card)
+        $U["$($t.Key)Big"] = $big
+        $U["$($t.Key)Sub"] = $sub
+        $i++
+    }
+
+    # Counter-Strike 2 card
+    $cs = New-UiCard 'Counter-Strike 2' 24 148 (4 * $tileW + 36) 150
+    $U.CsStatus = New-UiLabel '' 16 42 700 26 13 $true
+    $U.CsDetail = New-UiLabel '' 16 70 700 22 9.5 $false $script:C.Muted
+    $btnLaunch = New-UiButton 'Launch CS2' 16 104 130 32 $true
+    $btnAddDash = New-UiButton 'Add CS2 to my list' 156 104 170 32
+    $btnReg = New-UiButton 'Region Selector' 336 104 150 32
+    $btnLaunch.Add_Click({ Start-Cs2 })
+    $btnAddDash.Add_Click({ Add-Cs2Auto })
+    $btnReg.Add_Click({ try { Show-RegionSelector } catch { Write-Log "Region selector error: $($_.Exception.Message)" } })
+    $cs.Controls.AddRange(@($U.CsStatus, $U.CsDetail, $btnLaunch, $btnAddDash, $btnReg))
+    $page.Controls.Add($cs)
+
+    # Watched apps
+    $wc = New-UiCard 'Watched apps' 24 314 (4 * $tileW + 36) 280
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.View = 'Details'
+    $lv.FullRowSelect = $true
+    $lv.GridLines = $false
+    $lv.HideSelection = $true
+    $lv.BorderStyle = 'None'
+    $lv.Font = New-UiFont 9.5 $false
+    foreach ($col in @(@('Process', 150), @('Status', 90), @('PID', 70), @('CPU', 70), @('Memory', 90), @('Priority', 100), @('Running for', 110))) {
+        [void]$lv.Columns.Add($col[0], $col[1])
+    }
+    $lv.SetBounds(16, 46, (4 * $tileW + 36 - 32), 218)
+    $lv.Anchor = 'Top,Left,Right'
+    Set-DoubleBuffered $lv
+    $wc.Controls.Add($lv)
+    $U.DashList = $lv
+    $page.Controls.Add($wc)
+
+    $script:PageOnShow['Dashboard'] = {
+        $script:DashBlocks = $null
+        Update-Dashboard
+    }
+
+    $script:DashTimer = New-Object System.Windows.Forms.Timer
+    $script:DashTimer.Interval = 1000
+    $script:DashTimer.Add_Tick({
+        if ($script:CurrentPage -eq 'Dashboard' -and $form.Visible) {
+            try { Update-Dashboard } catch { Write-LogOnce 'dash' "Dashboard refresh failed: $($_.Exception.Message)" }
+        }
+    })
+    $script:DashTimer.Start()
+}
+
+function Start-Cs2 {
+    try {
+        Start-Process 'steam://rungameid/730'
+        Write-Log 'Launching CS2 through Steam.'
+    } catch {
+        Write-Log "Could not start CS2: $($_.Exception.Message)"
+        Show-Info "Could not start CS2 through Steam:`n$($_.Exception.Message)"
+    }
+}
+
+function Format-Duration([TimeSpan]$Span) {
+    if ($Span.TotalHours -ge 1) { return ('{0}h {1:00}m' -f [int][Math]::Floor($Span.TotalHours), $Span.Minutes) }
+    return ('{0}m {1:00}s' -f [int][Math]::Floor($Span.TotalMinutes), $Span.Seconds)
+}
+
+function Update-Dashboard {
+    $U = $script:Ui
+    if (-not $U.DashList) { return }
+
+    # --- tiles ---
+    if ($script:Active -and $null -ne $script:AppliedLevel) {
+        $U.VibBig.Text = "$($script:AppliedLevel)%"
+        $U.VibBig.ForeColor = $script:C.Good
+    } else {
+        $U.VibBig.Text = 'Stock'
+        $U.VibBig.ForeColor = $script:C.Muted
+    }
+    $U.VibSub.Text = Get-GpuSummary
+
+    $lat = $null
+    if ($script:SysAvailable -and [LatencyMonitor]::Running) {
+        $lat = Get-LatencyStats ([int[]][LatencyMonitor]::Samples())
+    }
+    if ($lat -and $null -ne $lat.Current) {
+        if ($lat.Current -lt 0) { $U.LatBig.Text = 'lost'; $U.LatBig.ForeColor = $script:C.Bad }
+        else {
+            $U.LatBig.Text = "$($lat.Current) ms"
+            $U.LatBig.ForeColor = $(if ($lat.Current -le 50) { $script:C.Good } elseif ($lat.Current -le 100) { $script:C.Warn } else { $script:C.Bad })
+        }
+        $U.LatSub.Text = "$([LatencyMonitor]::Host) - avg $($lat.Avg) ms, loss $($lat.Loss)%"
+    } else {
+        $U.LatBig.Text = '-'
+        $U.LatBig.ForeColor = $script:C.Muted
+        $U.LatSub.Text = 'Start the monitor on the Network page.'
+    }
+
+    $script:DashTick++
+    if ($null -eq $script:DashBlocks -or ($script:DashTick % 60) -eq 0) {
+        try {
+            $st = Read-FirewallRuleState
+            $script:DashBlocks = @($st.Keys | Where-Object { $st[$_].Enabled }).Count
+        } catch { $script:DashBlocks = 0 }
+    }
+    $U.BlkBig.Text = [string]$script:DashBlocks
+    $U.BlkBig.ForeColor = $(if ($script:DashBlocks -gt 0) { $script:C.Warn } else { $script:C.Muted })
+    $U.BlkSub.Text = $(if ($script:DashBlocks -gt 0) { 'regions currently blocked' } else { 'no regions blocked' })
+
+    $t = $script:Config.Tweaks
+    $enabled = @()
+    if ([bool]$t.PowerPlan) { $enabled += 'power plan' }
+    if ([bool]$t.PointerAccel) { $enabled += 'pointer' }
+    if ([bool]$t.LowerBackground) { $enabled += 'background apps' }
+    if ($script:InSession) {
+        $U.SesBig.Text = 'Active'
+        $U.SesBig.ForeColor = $script:C.Good
+    } else {
+        $U.SesBig.Text = 'Idle'
+        $U.SesBig.ForeColor = $script:C.Muted
+    }
+    $U.SesSub.Text = $(if ($enabled.Count -gt 0) { 'Tweaks: ' + ($enabled -join ', ') } else { 'No session tweaks enabled (see Tweaks).' })
+
+    # --- watched apps ---
+    $now = Get-Date
+    $lv = $U.DashList
+    $lv.BeginUpdate()
+    try {
+        $lv.Items.Clear()
+        $cs2Running = $null
+        foreach ($a in @($script:Config.Apps)) {
+            $procs = @([System.Diagnostics.Process]::GetProcessesByName([string]$a.Name))
+            if ($procs.Count -eq 0) {
+                $it = New-Object System.Windows.Forms.ListViewItem(([string]$a.Name) + '.exe')
+                foreach ($x in @('Not running', '', '', '', [string]$a.Priority, '')) { [void]$it.SubItems.Add($x) }
+                $it.ForeColor = $script:C.Muted
+                [void]$lv.Items.Add($it)
+                continue
+            }
+            foreach ($p in $procs) {
+                try {
+                    $cpu = ''
+                    $key = $p.Id
+                    $total = $p.TotalProcessorTime.TotalSeconds
+                    if ($script:CpuPrev.ContainsKey($key)) {
+                        $prev = $script:CpuPrev[$key]
+                        $dt = ($now - $prev.Time).TotalSeconds
+                        if ($dt -gt 0.2) { $cpu = ('{0:0.0}%' -f (100.0 * ($total - $prev.Cpu) / ($dt * [Environment]::ProcessorCount))) }
+                    }
+                    $script:CpuPrev[$key] = @{ Time = $now; Cpu = $total }
+                    $up = ''
+                    try { $up = Format-Duration ($now - $p.StartTime) } catch { }
+                    $prio = ''
+                    try { $prio = [string]$p.PriorityClass } catch { }
+                    $it = New-Object System.Windows.Forms.ListViewItem(([string]$a.Name) + '.exe')
+                    foreach ($x in @('Running', [string]$p.Id, $cpu, ('{0:0} MB' -f ($p.WorkingSet64 / 1MB)), $prio, $up)) { [void]$it.SubItems.Add($x) }
+                    $it.ForeColor = $script:C.Good
+                    [void]$lv.Items.Add($it)
+                    if (([string]$a.Name) -ieq 'cs2' -and -not $cs2Running) { $cs2Running = @{ Id = $p.Id; Up = $up; Prio = $prio } }
+                } catch { } finally { $p.Dispose() }
+            }
+        }
+        if ($lv.Items.Count -eq 0) {
+            $it = New-Object System.Windows.Forms.ListViewItem('No apps in the list yet - add some on the Apps page.')
+            $it.ForeColor = $script:C.Muted
+            [void]$lv.Items.Add($it)
+        }
+    } finally { $lv.EndUpdate() }
+
+    # --- CS2 card ---
+    $cs2 = @([System.Diagnostics.Process]::GetProcessesByName('cs2'))
+    if ($cs2.Count -gt 0) {
+        $U.CsStatus.Text = 'Counter-Strike 2 is running'
+        $U.CsStatus.ForeColor = $script:C.Good
+        $detail = "PID $($cs2[0].Id)"
+        try { $detail += ", running for $(Format-Duration ($now - $cs2[0].StartTime))" } catch { }
+        try { $detail += ", priority $($cs2[0].PriorityClass)" } catch { }
+        $U.CsDetail.Text = $detail
+        foreach ($p in $cs2) { $p.Dispose() }
+    } else {
+        $U.CsStatus.Text = 'Counter-Strike 2 is not running'
+        $U.CsStatus.ForeColor = $script:C.Muted
+        $U.CsDetail.Text = 'Vibrance, cores, priority and session tweaks apply as soon as a watched app starts.'
+    }
+    # forget CPU history of processes that are gone
+    if ($script:CpuPrev.Count -gt 200) { $script:CpuPrev = @{} }
+}
+
+# ---------- Apps page (the existing list and controls, laid out in the new window) ----------
+function Add-Cs2Auto {
+    foreach ($a in @($script:Config.Apps)) {
+        if (([string]$a.Name) -ieq 'cs2') { Show-Info 'Counter-Strike 2 (cs2.exe) is already in your list.'; return }
+    }
+    $dir = $null
+    try { $dir = Find-CS2Folder } catch { Write-Log "CS2 lookup failed: $($_.Exception.Message)" }
+    $exe = if ($dir) { Join-Path $dir 'cs2.exe' } else { $null }
+    if (-not $exe -or -not (Test-Path $exe)) {
+        Show-Info 'Counter-Strike 2 could not be found. Use Add... to pick cs2.exe yourself.'
+        return
+    }
+    $apps = New-Object System.Collections.ArrayList
+    foreach ($a in @($script:Config.Apps)) { [void]$apps.Add($a) }
+    [void]$apps.Add([pscustomobject]@{
+        Name          = 'cs2'
+        Path          = $exe
+        DisabledCores = [int[]]@(0)
+        CoresEnabled  = $false
+        Priority      = 'Default'
+        Vibrance      = $true
+        VibranceLevel = [int]$script:Config.TargetLevel
+    })
+    $script:Config.Apps = @($apps)
+    $script:Config.LastPickDir = $dir
+    Save-Config
+    Write-Log "Added cs2.exe automatically ($exe)."
+    Refresh-List
+    Check-Apps
+}
+
+function Layout-AppsPage {
+    $page = $script:Pages['Apps']
+    if (-not $page) { return }
+    $w = $page.ClientSize.Width
+    $h = $page.ClientSize.Height
+    if ($w -lt 400 -or $h -lt 300) { return }
+    $list.SetBounds(24, 70, ($w - 48), ($h - 70 - 150))
+    $lblSlider.SetBounds(24, ($h - 140), 250, 30)
+    $trk.SetBounds(280, ($h - 144), ($w - 280 - 110), 40)
+    $lblValue.SetBounds(($w - 100), ($h - 140), 76, 30)
+    $lblHint.SetBounds(24, ($h - 96), ($w - 48), 44)
+}
+
+function Build-AppsPage {
+    $page = New-UiPage 'Apps' $false
+    $btnAdd.SetBounds(24, 18, 120, 36)
+    $btnAddCs2 = New-UiButton 'Add CS2' 152 18 110 36
+    $btnRemove.SetBounds(270, 18, 110, 36)
+    $btnEdit.SetBounds(388, 18, 190, 36)
+    $btnAddCs2.Add_Click({ Add-Cs2Auto })
+    foreach ($b in @($btnAdd, $btnRemove, $btnEdit)) { Set-UiButtonStyle $b ($b -eq $btnAdd) }
+
+    foreach ($c in @($list, $lblSlider, $trk, $lblValue, $lblHint, $btnAdd, $btnRemove, $btnEdit)) { $c.Anchor = 'Top,Left' }
+    $lblSlider.Font = New-UiFont 9.5 $true
+    $lblHint.ForeColor = $script:C.Muted
+    $lblHint.TextAlign = 'TopLeft'
+    $lblHint.Text = 'Click the Vibrance or Disable Cores checkbox to toggle it. Double-click Level for a slider, or any other part of a row to choose cores and priority. On AMD GPUs the level is applied as Saturation.'
+    $trk.BackColor = $script:C.Content
+    $lblSlider.BackColor = $script:C.Content
+    $lblValue.BackColor = $script:C.Content
+    $lblValue.Font = New-UiFont 11 $true
+    $list.BorderStyle = 'FixedSingle'
+    $list.Font = New-UiFont 9.5 $false
+
+    $page.Controls.AddRange(@($list, $lblSlider, $trk, $lblValue, $lblHint, $btnAdd, $btnAddCs2, $btnRemove, $btnEdit))
+    $page.Add_Resize({ Layout-AppsPage })
+    Layout-AppsPage
+    $script:PageOnShow['Apps'] = { Refresh-List; Layout-AppsPage }
+}
+# ---------- Counter-Strike 2 page ----------
+function Get-LaunchString {
+    $parts = @()
+    $sel = @($script:Config.Cs2.LaunchOptions)
+    foreach ($d in $script:LaunchDefs) { if ($sel -contains $d.Key) { $parts += $d.Text } }
+    $fps = [int]$script:Config.Cs2.FpsMax
+    if ($script:Config.Cs2.UseFpsMax -and $fps -ge 0) { $parts += "+fps_max $fps" }
+    if ([bool]$script:Config.Cs2.Vulkan) { $parts += '-vulkan' }
+    $extra = ([string]$script:Config.Cs2.ExtraLaunch).Trim()
+    if ($extra) { $parts += $extra }
+    return ($parts -join ' ')
+}
+
+function Get-AutoexecText {
+    $lines = @('// Generated by cs2tility - safe to edit by hand.')
+    $sel = @($script:Config.Cs2.AutoexecCmds)
+    foreach ($p in $script:AutoexecPresets) {
+        if ($p.Cmd -eq 'host_writeconfig') { continue }
+        if ($sel -contains $p.Cmd) { $lines += $p.Cmd }
+    }
+    $custom = ([string]$script:Config.Cs2.CustomAutoexec) -split "`r?`n"
+    foreach ($c in $custom) { if ($c.Trim()) { $lines += $c.Trim() } }
+    $lines += 'host_writeconfig'
+    return ($lines -join "`r`n") + "`r`n"
+}
+
+function Get-SteamLaunchOptionsHelp { return 'In Steam: Library > right-click Counter-Strike 2 > Properties > General > Launch Options, then paste the line above.' }
+
+function Build-Cs2Page {
+    $page = New-UiPage 'CS2'
+    $U = $script:Ui
+    $cfg = $script:Config.Cs2
+    $W = 880
+
+    # --- Launch options card ---
+    $c1 = New-UiCard 'Launch options' 24 16 $W 330
+    $y = 46
+    foreach ($d in $script:LaunchDefs) {
+        $chk = New-UiCheck ("{0}  -  {1}" -f $d.Text, $d.Desc) 16 $y ($W - 32)
+        $chk.Tag = $d.Key
+        $chk.Checked = (@($cfg.LaunchOptions) -contains $d.Key)
+        $chk.Add_CheckedChanged({
+            param($s, $e)
+            $k = [string]$s.Tag
+            $cur = @($script:Config.Cs2.LaunchOptions | Where-Object { $_ -ne $k })
+            if ($s.Checked) { $cur += $k }
+            $script:Config.Cs2.LaunchOptions = [string[]]$cur
+            Save-Config
+            Update-LaunchPreview
+        })
+        $c1.Controls.Add($chk)
+        $y += 26
+    }
+    $U.ChkFps = New-UiCheck 'Cap FPS with +fps_max' 16 $y 190
+    $U.ChkFps.Checked = [bool]$cfg.UseFpsMax
+    $U.NumFps = New-Object System.Windows.Forms.NumericUpDown
+    $U.NumFps.SetBounds(212, ($y - 1), 80, 26)
+    $U.NumFps.Minimum = 0
+    $U.NumFps.Maximum = 1000
+    $U.NumFps.Value = [Math]::Max(0, [Math]::Min(1000, [int]$cfg.FpsMax))
+    $lblF = New-UiLabel '0 = uncapped. A common choice is a little above your monitor refresh rate.' 302 ($y + 2) 560 22 9 $false $script:C.Muted
+    $U.ChkFps.Add_CheckedChanged({ $script:Config.Cs2.UseFpsMax = [bool]$script:Ui.ChkFps.Checked; Save-Config; Update-LaunchPreview })
+    $U.NumFps.Add_ValueChanged({ $script:Config.Cs2.FpsMax = [int]$script:Ui.NumFps.Value; Save-Config; Update-LaunchPreview })
+    $c1.Controls.AddRange(@($U.ChkFps, $U.NumFps, $lblF))
+    $y += 30
+    $U.ChkVulkan = New-UiCheck '-vulkan  -  Use the Vulkan renderer instead of DirectX 11 (can help on some systems, hurt on others; test it).' 16 $y ($W - 32)
+    $U.ChkVulkan.Checked = [bool]$cfg.Vulkan
+    $U.ChkVulkan.Add_CheckedChanged({ $script:Config.Cs2.Vulkan = [bool]$script:Ui.ChkVulkan.Checked; Save-Config; Update-LaunchPreview })
+    $c1.Controls.Add($U.ChkVulkan)
+    $y += 30
+    $c1.Controls.Add((New-UiLabel 'Extra options:' 16 ($y + 3) 100 22 9.5))
+    $U.TxtExtra = New-Object System.Windows.Forms.TextBox
+    $U.TxtExtra.SetBounds(120, $y, ($W - 136), 26)
+    $U.TxtExtra.Text = [string]$cfg.ExtraLaunch
+    $U.TxtExtra.Add_TextChanged({ $script:Config.Cs2.ExtraLaunch = [string]$script:Ui.TxtExtra.Text; Save-Config; Update-LaunchPreview })
+    $c1.Controls.Add($U.TxtExtra)
+    $y += 36
+    $U.TxtLaunch = New-Object System.Windows.Forms.TextBox
+    $U.TxtLaunch.SetBounds(16, $y, ($W - 190), 26)
+    $U.TxtLaunch.ReadOnly = $true
+    $U.TxtLaunch.BackColor = (New-Color '#F6F7F9')
+    $U.TxtLaunch.Font = New-UiFont 9.5 $false 'Consolas'
+    $btnCopy = New-UiButton 'Copy' ($W - 164) ($y - 2) 70 30 $true
+    $btnCopy.Add_Click({
+        try { [System.Windows.Forms.Clipboard]::SetText([string]$script:Ui.TxtLaunch.Text); Show-Info ("Copied.`n`n" + (Get-SteamLaunchOptionsHelp)) } catch { }
+    })
+    $btnHelp = New-UiButton 'Steam...' ($W - 88) ($y - 2) 72 30
+    $btnHelp.Add_Click({ Show-Info ((Get-SteamLaunchOptionsHelp) + "`n`nNote: -novid, -tickrate and -freq were CS:GO options and are ignored by CS2, so they are not offered here.") })
+    $c1.Controls.AddRange(@($U.TxtLaunch, $btnCopy, $btnHelp))
+    $c1.Height = $y + 46
+    $page.Controls.Add($c1)
+
+    # --- autoexec card ---
+    $top = $c1.Bottom + 16
+    $c2 = New-UiCard 'autoexec.cfg builder' 24 $top $W 100
+    $y = 46
+    foreach ($p in $script:AutoexecPresets) {
+        if ($p.Cmd -eq 'host_writeconfig') { continue }
+        $chk = New-UiCheck ("{0}  -  {1}" -f $p.Cmd, $p.Desc) 16 $y ($W - 32)
+        $chk.Tag = $p.Cmd
+        $chk.Checked = (@($cfg.AutoexecCmds) -contains $p.Cmd)
+        $chk.Add_CheckedChanged({
+            param($s, $e)
+            $k = [string]$s.Tag
+            $cur = @($script:Config.Cs2.AutoexecCmds | Where-Object { $_ -ne $k })
+            if ($s.Checked) { $cur += $k }
+            $script:Config.Cs2.AutoexecCmds = [string[]]$cur
+            Save-Config
+        })
+        $c2.Controls.Add($chk)
+        $y += 26
+    }
+    $c2.Controls.Add((New-UiLabel 'Your own commands (one per line):' 16 ($y + 4) 400 20 9.5 $true))
+    $y += 28
+    $U.TxtCustom = New-Object System.Windows.Forms.TextBox
+    $U.TxtCustom.Multiline = $true
+    $U.TxtCustom.ScrollBars = 'Vertical'
+    $U.TxtCustom.SetBounds(16, $y, ($W - 32), 80)
+    $U.TxtCustom.Font = New-UiFont 9.5 $false 'Consolas'
+    $U.TxtCustom.Text = ([string]$cfg.CustomAutoexec) -replace "`r?`n", "`r`n"
+    $U.TxtCustom.Add_TextChanged({ $script:Config.Cs2.CustomAutoexec = [string]$script:Ui.TxtCustom.Text; Save-Config })
+    $c2.Controls.Add($U.TxtCustom)
+    $y += 90
+    $btnWrite = New-UiButton 'Write autoexec.cfg' 16 $y 170 32 $true
+    $btnPrev = New-UiButton 'Preview' 194 $y 100 32
+    $btnOpenCfg = New-UiButton 'Open cfg folder' 302 $y 140 32
+    $U.AutoexecNote = New-UiLabel '' 452 ($y + 6) ($W - 468) 22 9 $false $script:C.Muted
+    $btnWrite.Add_Click({ Write-AutoexecFile })
+    $btnPrev.Add_Click({ Show-Info (Get-AutoexecText) 'autoexec.cfg preview' })
+    $btnOpenCfg.Add_Click({ $l = Get-Cs2Layout; if ($l.Cfg) { Open-Folder $l.Cfg } else { Show-Info 'CS2 folder not found.' } })
+    $c2.Controls.AddRange(@($btnWrite, $btnPrev, $btnOpenCfg, $U.AutoexecNote))
+    $c2.Height = $y + 50
+    $page.Controls.Add($c2)
+
+    # --- folders + backup card ---
+    $top = $c2.Bottom + 16
+    $c3 = New-UiCard 'Folders and settings backup' 24 $top $W 190
+    $c3.Controls.Add((New-UiLabel 'Backups include your CS2 config, video settings and autoexec.cfg. A backup is also made automatically before a restore.' 16 40 ($W - 32) 22 9 $false $script:C.Muted))
+    $c3.Controls.Add((New-UiLabel 'Steam account:' 16 74 110 22 9.5))
+    $U.CmbAcc = New-Object System.Windows.Forms.ComboBox
+    $U.CmbAcc.DropDownStyle = 'DropDownList'
+    $U.CmbAcc.SetBounds(130, 71, 260, 26)
+    $c3.Controls.Add($U.CmbAcc)
+    $bBk = New-UiButton 'Back up now' 16 110 130 32 $true
+    $bRs = New-UiButton 'Restore...' 154 110 110 32
+    $bBd = New-UiButton 'Open backups' 272 110 130 32
+    $bG = New-UiButton 'Game folder' 410 110 120 32
+    $bU = New-UiButton 'Userdata folder' 538 110 140 32
+    $U.BackupNote = New-UiLabel '' 16 152 ($W - 32) 22 9 $false $script:C.Muted
+    $bBk.Add_Click({
+        try {
+            $id = [string]$script:Ui.CmbAcc.SelectedItem
+            if (-not $id) { Show-Info 'No Steam account with CS2 settings was found.'; return }
+            $zip = New-Cs2Backup $id
+            $script:Ui.BackupNote.Text = "Saved: $zip"
+        } catch { Show-Info "Backup failed:`n$($_.Exception.Message)" }
+    })
+    $bRs.Add_Click({
+        try {
+            $id = [string]$script:Ui.CmbAcc.SelectedItem
+            if (-not $id) { Show-Info 'No Steam account with CS2 settings was found.'; return }
+            $ofd = New-Object System.Windows.Forms.OpenFileDialog
+            $ofd.InitialDirectory = (Get-BackupDir)
+            $ofd.Filter = 'cs2tility backups (*.zip)|*.zip'
+            if ($ofd.ShowDialog($form) -ne 'OK') { return }
+            if ([System.Diagnostics.Process]::GetProcessesByName('cs2').Count -gt 0) {
+                Show-Info 'Close Counter-Strike 2 first. It rewrites its settings when it exits and would overwrite the restore.'
+                return
+            }
+            $ans = [System.Windows.Forms.MessageBox]::Show($form, "Restore settings from`n$($ofd.FileName)`n`nYour current settings are backed up first. Continue?", 'cs2tility', 'YesNo', 'Question')
+            if ($ans -ne 'Yes') { return }
+            [void](New-Cs2Backup $id 'before_restore')
+            $n = Restore-Cs2Backup $ofd.FileName $id
+            $script:Ui.BackupNote.Text = "Restored $n item(s)."
+        } catch { Show-Info "Restore failed:`n$($_.Exception.Message)" }
+    })
+    $bBd.Add_Click({ Open-Folder (Get-BackupDir) })
+    $bG.Add_Click({ $l = Get-Cs2Layout; if ($l.Game) { Open-Folder $l.Game } else { Show-Info 'CS2 folder not found.' } })
+    $bU.Add_Click({
+        $id = [string]$script:Ui.CmbAcc.SelectedItem
+        $acc = @(Get-SteamAccounts) | Where-Object { $_.Id -eq $id } | Select-Object -First 1
+        if ($acc) { Open-Folder (Split-Path $acc.Local) } else { Show-Info 'No Steam account with CS2 settings was found.' }
+    })
+    $c3.Controls.AddRange(@($bBk, $bRs, $bBd, $bG, $bU, $U.BackupNote))
+    $page.Controls.Add($c3)
+
+    $script:PageOnShow['CS2'] = {
+        Update-LaunchPreview
+        $U = $script:Ui
+        $U.CmbAcc.Items.Clear()
+        foreach ($a in @(Get-SteamAccounts)) { [void]$U.CmbAcc.Items.Add($a.Id) }
+        if ($U.CmbAcc.Items.Count -gt 0) { $U.CmbAcc.SelectedIndex = 0 }
+    }
+}
+
+function Update-LaunchPreview {
+    if ($script:Ui.TxtLaunch) { $script:Ui.TxtLaunch.Text = Get-LaunchString }
+}
+
+function Write-AutoexecFile {
+    $l = Get-Cs2Layout
+    if (-not $l.Cfg) { Show-Info 'Counter-Strike 2 was not found, so autoexec.cfg cannot be written.'; return }
+    try {
+        if (-not (Test-Path $l.Cfg)) { New-Item -ItemType Directory -Path $l.Cfg -Force | Out-Null }
+        $target = Join-Path $l.Cfg 'autoexec.cfg'
+        if (Test-Path $target) {
+            $first = (Get-Content -LiteralPath $target -TotalCount 1 -ErrorAction SilentlyContinue)
+            if ($first -notmatch 'Generated by cs2tility') {
+                $ans = [System.Windows.Forms.MessageBox]::Show($form, "An autoexec.cfg that cs2tility did not create already exists.`nIt will be saved as autoexec.cfg.bak and replaced. Continue?", 'cs2tility', 'YesNo', 'Warning')
+                if ($ans -ne 'Yes') { return }
+                Copy-Item -LiteralPath $target -Destination ($target + '.bak') -Force
+            }
+        }
+        [System.IO.File]::WriteAllText($target, (Get-AutoexecText), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Log "autoexec.cfg written to $target."
+        $script:Ui.AutoexecNote.Text = 'Written. CS2 loads autoexec.cfg at startup; use +exec autoexec if yours does not.'
+    } catch { Show-Info "Could not write autoexec.cfg:`n$($_.Exception.Message)" }
+}
+
+# ---------- Tweaks page ----------
+function New-TweakRow($Card, [string]$Title, [string]$Desc, [int]$Y, [scriptblock]$Get, [scriptblock]$Set) {
+    $chk = New-UiCheck $Title 16 $Y 700 24
+    $chk.Font = New-UiFont 9.5 $true
+    $d = New-UiLabel $Desc 38 ($Y + 24) 800 34 9 $false $script:C.Muted
+    $chk.Tag = @{ Set = $Set; Busy = $true }
+    try { $chk.Checked = [bool](& $Get) } catch { $chk.Checked = $false }
+    $chk.Tag.Busy = $false
+    $chk.Add_CheckedChanged({
+        param($s, $e)
+        if ($s.Tag.Busy) { return }
+        try { & $s.Tag.Set ([bool]$s.Checked) }
+        catch {
+            Write-Log "Tweak failed: $($_.Exception.Message)"
+            $s.Tag.Busy = $true; $s.Checked = (-not $s.Checked); $s.Tag.Busy = $false
+            Show-Info "That change could not be applied:`n$($_.Exception.Message)"
+        }
+    })
+    $Card.Controls.AddRange(@($chk, $d))
+    return $chk
+}
+
+function Build-TweaksPage {
+    $page = New-UiPage 'Tweaks'
+    $U = $script:Ui
+    $W = 880
+
+    $note = New-UiLabel 'Nothing here needs administrator rights or changes system-wide files. Session tweaks are applied while a watched app runs and put back when it closes. Windows options are per-user registry values you can untick at any time.' 24 14 $W 44 9.5 $false $script:C.Muted
+    $page.Controls.Add($note)
+
+    # Session tweaks
+    $c1 = New-UiCard 'While a watched app is running' 24 66 $W 300
+    $t = $script:Config.Tweaks
+    $y = 44
+    $r = New-TweakRow $c1 'Switch to the High / Ultimate performance power plan' 'Prevents CPU down-clocking and core parking during a match. Your previous plan is restored when the game closes (also after a crash or restart). Does nothing if no such plan exists on this PC.' $y { [bool]$script:Config.Tweaks.PowerPlan } { param($v) $script:Config.Tweaks.PowerPlan = $v; Save-Config; if ($v) { Restart-GameSession } elseif ($script:InSession) { Exit-GameSession; Enter-GameSession } }
+    $y += 64
+    $r = New-TweakRow $c1 'Turn off pointer acceleration ("Enhance pointer precision")' 'Gives 1:1 mouse movement while gaming. The original setting is restored afterwards. Only applies if it was on.' $y { [bool]$script:Config.Tweaks.PointerAccel } { param($v) $script:Config.Tweaks.PointerAccel = $v; Save-Config; if ($script:InSession) { Exit-GameSession; Enter-GameSession } }
+    $y += 64
+    $r = New-TweakRow $c1 'Lower the priority of background apps' 'Sets the programs listed below to Below Normal while gaming and back afterwards. Never touches CS2, Steam, or anything in your watched list.' $y { [bool]$script:Config.Tweaks.LowerBackground } { param($v) $script:Config.Tweaks.LowerBackground = $v; Save-Config; if ($script:InSession) { Exit-GameSession; Enter-GameSession } }
+    $y += 64
+    $c1.Controls.Add((New-UiLabel 'Background programs (process names, comma separated):' 38 $y 500 20 9))
+    $U.TxtBg = New-Object System.Windows.Forms.TextBox
+    $U.TxtBg.SetBounds(38, ($y + 22), ($W - 54), 26)
+    $U.TxtBg.Text = [string]$t.BackgroundApps
+    $U.TxtBg.Add_Leave({ $script:Config.Tweaks.BackgroundApps = [string]$script:Ui.TxtBg.Text; Save-Config })
+    $c1.Controls.Add($U.TxtBg)
+    $c1.Height = $y + 62
+    $page.Controls.Add($c1)
+
+    # Windows settings
+    $c2 = New-UiCard 'Windows gaming settings' 24 ($c1.Bottom + 16) $W 300
+    $y = 44
+    $r = New-TweakRow $c2 'Windows Game Mode' 'Lets Windows prioritise the game and hold back updates and driver installs while you play. Recommended on.' $y { Get-GameModeState } { param($v) Set-GameModeState $v }
+    $y += 56
+    $r = New-TweakRow $c2 'Turn off Game DVR / background recording' 'Stops Xbox Game Bar capturing in the background, which can cost FPS and cause stutter. Untick to go back to the Windows default.' $y { Get-DvrOffState } { param($v) Set-DvrOffState $v }
+    $y += 56
+    $r = New-TweakRow $c2 'Run CS2 on the high-performance GPU' 'Laptops and hybrid-GPU PCs: sets the Windows graphics preference for cs2.exe so it never lands on the integrated GPU.' $y { $l = Get-Cs2Layout; Get-GpuPrefState $l.Exe } { param($v) $l = Get-Cs2Layout; if (-not $l.Exe) { throw 'Counter-Strike 2 was not found.' }; Set-GpuPrefState $l.Exe $v }
+    $y += 56
+    $r = New-TweakRow $c2 'Disable fullscreen optimizations for CS2' 'Sets the "Disable fullscreen optimizations" compatibility flag on cs2.exe. A common tweak for input lag and stutter; results vary, so test it.' $y { $l = Get-Cs2Layout; Get-FsoState $l.Exe } { param($v) $l = Get-Cs2Layout; if (-not $l.Exe) { throw 'Counter-Strike 2 was not found.' }; Set-FsoState $l.Exe $v }
+    $y += 56
+    $c2.Height = $y + 8
+    $page.Controls.Add($c2)
+
+    # Links
+    $c3 = New-UiCard 'Related Windows settings' 24 ($c2.Bottom + 16) $W 130
+    $c3.Controls.Add((New-UiLabel 'Shortcuts to the Windows pages that matter for gaming.' 16 40 ($W - 32) 20 9 $false $script:C.Muted))
+    $links = @(
+        @{ T = 'Graphics settings';  U = 'ms-settings:display-advanced-graphics' },
+        @{ T = 'Game Mode';          U = 'ms-settings:gaming-gamemode' },
+        @{ T = 'Mouse settings';     U = 'ms-settings:mousetouchpad' },
+        @{ T = 'Power options';      U = 'powercfg.cpl' },
+        @{ T = 'Display refresh rate'; U = 'ms-settings:display-advanced' }
+    )
+    $x = 16
+    foreach ($l in $links) {
+        $b = New-UiButton $l.T $x 70 160 32
+        $b.Tag = $l.U
+        $b.Add_Click({ param($s, $e) try { Start-Process ([string]$s.Tag) } catch { Show-Info 'Could not open that page.' } })
+        $c3.Controls.Add($b)
+        $x += 168
+    }
+    $page.Controls.Add($c3)
+}
+
+# ---------- Network page ----------
+$script:LatencyTargets = @(
+    @{ Name = 'Cloudflare (1.1.1.1)'; Host = '1.1.1.1' },
+    @{ Name = 'Google (8.8.8.8)';     Host = '8.8.8.8' },
+    @{ Name = 'Quad9 (9.9.9.9)';      Host = '9.9.9.9' }
+)
+
+function Build-NetworkPage {
+    $page = New-UiPage 'Network'
+    $U = $script:Ui
+    $W = 880
+
+    $c1 = New-UiCard 'Live latency monitor' 24 16 $W 420
+    $c1.Controls.Add((New-UiLabel 'Pings a target once per second so you can spot jitter and packet loss. For a CS2 server, pick a Valve relay below (the Regions page lists the same ones).' 16 40 ($W - 32) 22 9 $false $script:C.Muted))
+    $c1.Controls.Add((New-UiLabel 'Target:' 16 76 60 22 9.5))
+    $U.CmbTarget = New-Object System.Windows.Forms.ComboBox
+    $U.CmbTarget.DropDownStyle = 'DropDown'
+    $U.CmbTarget.SetBounds(76, 73, 300, 26)
+    foreach ($t in $script:LatencyTargets) { [void]$U.CmbTarget.Items.Add($t.Host) }
+    $U.CmbTarget.Text = [string]$script:Config.Network.Target
+    $U.BtnMon = New-UiButton 'Start' 390 70 100 32 $true
+    $U.BtnMon.Add_Click({
+        if (-not $script:SysAvailable) { Show-Info 'The latency monitor could not be loaded on this system. See the log.'; return }
+        if ([LatencyMonitor]::Running) {
+            [LatencyMonitor]::Stop()
+            $script:Ui.BtnMon.Text = 'Start'
+        } else {
+            $h = ([string]$script:Ui.CmbTarget.Text).Trim()
+            if ($h -notmatch '^[A-Za-z0-9._\-:]+$') { Show-Info 'Enter a host name or IP address.'; return }
+            $script:Config.Network.Target = $h
+            Save-Config
+            [LatencyMonitor]::Start($h)
+            $script:Ui.BtnMon.Text = 'Stop'
+            Write-Log "Latency monitor started for $h." 'Debug'
+        }
+        Update-NetworkPage
+    })
+    $c1.Controls.AddRange(@($U.CmbTarget, $U.BtnMon))
+
+    $statNames = @('Current', 'Average', 'Min', 'Max', 'Jitter', 'Loss')
+    $x = 16
+    foreach ($n in $statNames) {
+        $cap = New-UiLabel $n.ToUpper() $x 116 130 16 8 $true $script:C.Muted
+        $val = New-UiLabel '-' $x 132 130 32 16 $true
+        $c1.Controls.AddRange(@($cap, $val))
+        $U["Stat$n"] = $val
+        $x += 140
+    }
+
+    $U.Graph = New-Object System.Windows.Forms.PictureBox
+    $U.Graph.SetBounds(16, 176, ($W - 32), 230)
+    $U.Graph.BackColor = (New-Color '#10141B')
+    Set-DoubleBuffered $U.Graph
+    $U.Graph.Add_Paint({ param($s, $e) try { Paint-LatencyGraph $e.Graphics $s.ClientSize } catch { } })
+    $c1.Controls.Add($U.Graph)
+    $page.Controls.Add($c1)
+
+    $c2 = New-UiCard 'Network tools' 24 ($c1.Bottom + 16) $W 150
+    $c2.Controls.Add((New-UiLabel 'Housekeeping that is safe to run any time.' 16 40 ($W - 32) 20 9 $false $script:C.Muted))
+    $bDns = New-UiButton 'Flush DNS cache' 16 72 160 32
+    $bDns.Add_Click({
+        try { & ipconfig.exe /flushdns 2>&1 | Out-Null; Write-Log 'DNS cache flushed.'; Show-Info 'DNS cache flushed.' }
+        catch { Show-Info "Could not flush DNS:`n$($_.Exception.Message)" }
+    })
+    $bAdp = New-UiButton 'Network connections' 184 72 170 32
+    $bAdp.Add_Click({ try { Start-Process 'ncpa.cpl' } catch { } })
+    $bSt = New-UiButton 'Steam network status' 362 72 170 32
+    $bSt.Add_Click({ try { Start-Process 'https://steamstat.us/' } catch { } })
+    $bFw = New-UiButton 'Region Selector...' 540 72 160 32 $true
+    $bFw.Add_Click({ try { Show-RegionSelector } catch { Write-Log "Region selector error: $($_.Exception.Message)" } })
+    $c2.Controls.AddRange(@($bDns, $bAdp, $bSt, $bFw))
+    $c2.Controls.Add((New-UiLabel 'Tip: a wired connection and a router with SQM / smart queue management do far more for CS2 than any registry tweak. Old "TCP optimizer" and Nagle tweaks do not affect CS2, which uses UDP.' 16 112 ($W - 32) 34 9 $false $script:C.Muted))
+    $page.Controls.Add($c2)
+
+    $script:PageOnShow['Network'] = { Update-NetworkPage }
+    $script:NetTimer = New-Object System.Windows.Forms.Timer
+    $script:NetTimer.Interval = 1000
+    $script:NetTimer.Add_Tick({
+        if ($script:CurrentPage -eq 'Network' -and $form.Visible) { try { Update-NetworkPage } catch { } }
+    })
+    $script:NetTimer.Start()
+}
+
+function Update-NetworkPage {
+    $U = $script:Ui
+    if (-not $U.Graph) { return }
+    if ($script:SysAvailable) { $U.BtnMon.Text = $(if ([LatencyMonitor]::Running) { 'Stop' } else { 'Start' }) }
+    $st = $null
+    if ($script:SysAvailable -and [LatencyMonitor]::Running) { $st = Get-LatencyStats ([int[]][LatencyMonitor]::Samples()) }
+    $fmt = { param($v, $suffix) if ($null -eq $v) { '-' } else { "$v$suffix" } }
+    if ($st) {
+        $U.StatCurrent.Text = $(if ($null -ne $st.Current -and $st.Current -lt 0) { 'lost' } else { & $fmt $st.Current ' ms' })
+        $U.StatAverage.Text = & $fmt $st.Avg ' ms'
+        $U.StatMin.Text = & $fmt $st.Min ' ms'
+        $U.StatMax.Text = & $fmt $st.Max ' ms'
+        $U.StatJitter.Text = & $fmt $st.Jitter ' ms'
+        $U.StatLoss.Text = & $fmt $st.Loss ' %'
+        $U.StatLoss.ForeColor = $(if ($null -ne $st.Loss -and $st.Loss -gt 0) { $script:C.Bad } else { $script:C.Text })
+    } else {
+        foreach ($n in @('Current', 'Average', 'Min', 'Max', 'Jitter', 'Loss')) { $U["Stat$n"].Text = '-'; $U["Stat$n"].ForeColor = $script:C.Text }
+    }
+    $U.Graph.Invalidate()
+}
+
+function Paint-LatencyGraph($g, $size) {
+    $g.SmoothingMode = 'AntiAlias'
+    $w = $size.Width; $h = $size.Height
+    $samples = @()
+    if ($script:SysAvailable -and [LatencyMonitor]::Running) { $samples = [int[]][LatencyMonitor]::Samples() }
+    $textBrush = New-Object System.Drawing.SolidBrush((New-Color '#7F8A9B'))
+    $font = New-UiFont 8.5 $false
+    if ($samples.Count -lt 2) {
+        $g.DrawString('Press Start to begin measuring.', $font, $textBrush, 14, 12)
+        $textBrush.Dispose(); $font.Dispose()
+        return
+    }
+    $view = @($samples | Select-Object -Last 120)
+    $ok = @($view | Where-Object { $_ -ge 0 })
+    $max = 50
+    if ($ok.Count -gt 0) { $max = [Math]::Max(50, [int]([Math]::Ceiling((($ok | Measure-Object -Maximum).Maximum * 1.2) / 10) * 10)) }
+    $gridPen = New-Object System.Drawing.Pen((New-Color '#222A36'))
+    foreach ($f in @(0.25, 0.5, 0.75)) {
+        $yy = [single]($h * $f)
+        $g.DrawLine($gridPen, [single]0, $yy, [single]$w, $yy)
+    }
+    $g.DrawString("$max ms", $font, $textBrush, 6, 4)
+    $g.DrawString('0', $font, $textBrush, 6, ($h - 18))
+    $stepX = [single]($w / [Math]::Max(1, ($view.Count - 1)))
+    $linePen = New-Object System.Drawing.Pen($script:C.Accent, 2)
+    $lossBrush = New-Object System.Drawing.SolidBrush((New-Color '#C8303B'))
+    $prev = $null
+    for ($i = 0; $i -lt $view.Count; $i++) {
+        $x = [single]($i * $stepX)
+        if ($view[$i] -lt 0) {
+            $g.FillRectangle($lossBrush, ($x - 2), 0, 4, $h)
+            $prev = $null
+            continue
+        }
+        $y = [single]($h - 8 - ($view[$i] / [double]$max) * ($h - 24))
+        if ($null -ne $prev) { $g.DrawLine($linePen, $prev.X, $prev.Y, $x, $y) }
+        $prev = New-Object System.Drawing.PointF($x, $y)
+    }
+    $gridPen.Dispose(); $linePen.Dispose(); $lossBrush.Dispose(); $textBrush.Dispose(); $font.Dispose()
+}
+
+# ---------- Regions page (launcher for the full Region Selector window) ----------
+function Build-RegionsPage {
+    $page = New-UiPage 'Regions'
+    $U = $script:Ui
+    $W = 880
+    $c = New-UiCard 'CS2 Region Selector' 24 16 $W 270
+    $c.Controls.Add((New-UiLabel 'Block the Valve datacenters you do not want to connect to (for example far-away regions with high ping) using Windows Firewall rules, with a world map, live ping per region and a "block all but the closest" shortcut.' 16 42 ($W - 32) 48 10 $false $script:C.Muted))
+    $U.RegSummary = New-UiLabel '' 16 100 ($W - 32) 28 12 $true
+    $U.RegDetail = New-UiLabel '' 16 130 ($W - 32) 40 9.5 $false $script:C.Muted
+    $b1 = New-UiButton 'Open Region Selector' 16 186 200 38 $true
+    $b1.Add_Click({ try { Show-RegionSelector } catch { Write-Log "Region selector error: $($_.Exception.Message)" }; Update-RegionsPage })
+    $b2 = New-UiButton 'Refresh' 224 186 100 38
+    $b2.Add_Click({ $script:DashBlocks = $null; Update-RegionsPage })
+    $c.Controls.AddRange(@($U.RegSummary, $U.RegDetail, $b1, $b2))
+    $page.Controls.Add($c)
+    $note = New-UiCard 'Good to know' 24 302 $W 150
+    $note.Controls.Add((New-UiLabel ("- Changing firewall rules needs administrator rights; Windows will ask when you apply.`r`n- Blocking regions can lengthen matchmaking queues, and CS2 may route to another datacenter than the one you expect.`r`n- Rules created by cs2tility are named so they can be found and removed from the same window.") 16 42 ($W - 32) 96 9.5 $false $script:C.Muted))
+    $page.Controls.Add($note)
+    $script:PageOnShow['Regions'] = { Update-RegionsPage }
+}
+
+function Update-RegionsPage {
+    $U = $script:Ui
+    if (-not $U.RegSummary) { return }
+    try {
+        $st = Read-FirewallRuleState
+        $blocked = @($st.Keys | Where-Object { $st[$_].Enabled })
+        if ($blocked.Count -gt 0) {
+            $U.RegSummary.Text = "$($blocked.Count) region(s) blocked"
+            $U.RegSummary.ForeColor = $script:C.Warn
+            $U.RegDetail.Text = (($blocked | Sort-Object) -join ', ')
+        } else {
+            $U.RegSummary.Text = 'No regions blocked'
+            $U.RegSummary.ForeColor = $script:C.Good
+            $U.RegDetail.Text = 'CS2 can use every datacenter.'
+        }
+    } catch {
+        $U.RegSummary.Text = 'Block status unavailable'
+        $U.RegSummary.ForeColor = $script:C.Muted
+        $U.RegDetail.Text = 'Open the Region Selector to view or change blocks.'
+    }
+}
+
+# ---------- Logs page ----------
+function Build-LogsPage {
+    $page = New-UiPage 'Logs' $false
+    $U = $script:Ui
+    $U.LogBox = New-Object System.Windows.Forms.TextBox
+    $U.LogBox.Multiline = $true
+    $U.LogBox.ReadOnly = $true
+    $U.LogBox.ScrollBars = 'Both'
+    $U.LogBox.WordWrap = $false
+    $U.LogBox.Font = New-UiFont 9 $false 'Consolas'
+    $U.LogBox.BackColor = (New-Color '#10141B')
+    $U.LogBox.ForeColor = (New-Color '#D7DEE9')
+    $U.LogBox.BorderStyle = 'None'
+    $U.LogBox.SetBounds(24, 62, 800, 440)
+    $U.LogBox.Anchor = 'Top,Bottom,Left,Right'
+    $bR = New-UiButton 'Refresh' 24 16 100 32 $true
+    $bO = New-UiButton 'Open folder' 132 16 120 32
+    $bC = New-UiButton 'Clear log' 260 16 100 32
+    $bR.Add_Click({ Update-LogsPage })
+    $bO.Add_Click({ Open-Folder $script:AppDir })
+    $bC.Add_Click({
+        $ans = [System.Windows.Forms.MessageBox]::Show($form, 'Clear the log file?', 'cs2tility', 'YesNo', 'Question')
+        if ($ans -eq 'Yes') { try { Set-Content -LiteralPath $script:LogPath -Value '' -Encoding UTF8 } catch { }; Update-LogsPage }
+    })
+    $page.Controls.AddRange(@($bR, $bO, $bC, $U.LogBox))
+    $page.Add_Resize({
+        $p = $script:Pages['Logs']
+        if ($p.ClientSize.Width -gt 100 -and $p.ClientSize.Height -gt 100) {
+            $script:Ui.LogBox.SetBounds(24, 62, ($p.ClientSize.Width - 48), ($p.ClientSize.Height - 80))
+        }
+    })
+    $script:PageOnShow['Logs'] = { Update-LogsPage }
+}
+
+function Update-LogsPage {
+    $U = $script:Ui
+    if (-not $U.LogBox) { return }
+    try {
+        if (Test-Path $script:LogPath) {
+            $lines = @(Get-Content -LiteralPath $script:LogPath -Tail 400 -ErrorAction Stop)
+            $U.LogBox.Text = ($lines -join "`r`n")
+        } else {
+            $U.LogBox.Text = "No log yet. Logging level: $($script:Config.LogLevel) (change it in Settings)."
+        }
+        $U.LogBox.SelectionStart = $U.LogBox.TextLength
+        $U.LogBox.ScrollToCaret()
+    } catch { $U.LogBox.Text = "Could not read the log: $($_.Exception.Message)" }
+}
+
+# ---------- About page ----------
+function Build-AboutPage {
+    $page = New-UiPage 'About'
+    $U = $script:Ui
+    $W = 880
+    $c = New-UiCard '' 24 16 $W 330
+    $c.Controls.Add((New-UiLabel 'cs2tility' 20 18 400 36 22 $true))
+    $c.Controls.Add((New-UiLabel "Version $($script:AppVersion)" 22 58 400 22 10 $false $script:C.Muted))
+    $c.Controls.Add((New-UiLabel 'A small tray utility for Counter-Strike 2 and other games: per-app digital vibrance (NVIDIA) or saturation (AMD), CPU core affinity and priority, a CS2 region selector, launch options and autoexec builder, settings backup, a latency monitor and reversible Windows gaming tweaks.' 22 92 ($W - 44) 60 10))
+    $b1 = New-UiButton 'Check for updates' 22 168 160 34 $true
+    $b1.Add_Click({ try { Check-ForUpdate $false } catch { Show-Info "Update check failed:`n$($_.Exception.Message)" } })
+    $b2 = New-UiButton 'Open GitHub page' 190 168 160 34
+    $b2.Add_Click({ try { Start-Process 'https://github.com/ranalli/cs2tility' } catch { } })
+    $b3 = New-UiButton 'Settings...' 358 168 120 34
+    $b3.Add_Click({ try { Show-SettingsDialog } catch { } })
+    $b4 = New-UiButton 'Open data folder' 486 168 150 34
+    $b4.Add_Click({ Open-Folder $script:AppDir })
+    $c.Controls.AddRange(@($b1, $b2, $b3, $b4))
+    $gpu = Get-GpuSummary
+    $c.Controls.Add((New-UiLabel ("Detected GPU: " + $(if ($gpu) { $gpu } else { 'unknown' })) 22 224 ($W - 44) 22 9.5 $false $script:C.Muted))
+    $c.Controls.Add((New-UiLabel "Settings and logs: $($script:AppDir)" 22 248 ($W - 44) 22 9.5 $false $script:C.Muted))
+    $c.Controls.Add((New-UiLabel 'Not affiliated with Valve, NVIDIA, AMD or Microsoft. Use at your own risk; every tweak can be reversed from this app.' 22 280 ($W - 44) 36 9 $false $script:C.Muted))
+    $page.Controls.Add($c)
+}
+
 # ---------- Tray menu ----------
 $showManager = {
     Write-Log 'Manager window opened.' 'Debug'
@@ -3346,6 +5019,7 @@ if (Test-Path $oldLnk) {
 }
 
 Refresh-List
+try { Initialize-Shell } catch { Write-Log "Window setup failed: $($_.Exception.Message)" }
 Write-Log "Started v$($script:AppVersion). Watching $(@($script:Config.Apps).Count) app(s). Log level: $($script:Config.LogLevel)."
 Write-Log "Environment: PowerShell $($PSVersionTable.PSVersion), $([Environment]::OSVersion.VersionString), $([Environment]::ProcessorCount) logical processor(s), script: $(if ($PSCommandPath) { $PSCommandPath } else { '(in memory)' })" 'Debug'
 Invoke-FirstRun
