@@ -341,7 +341,7 @@ public static class RegionPinger
 [Win32Console]::Hide()
 
 # ---------- Paths / config ----------
-$script:AppVersion = '4.0.1'   # bump this when you publish a new copy to GitHub
+$script:AppVersion = '4.1.1'   # bump this when you publish a new copy to GitHub
 $script:RepoUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/main/cs2tility.ps1'
 $script:IconUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/refs/heads/main/vibrance.ico'
 $script:AppDir     = Join-Path $env:LOCALAPPDATA 'cs2tility'
@@ -399,6 +399,8 @@ function Load-Config {
     $cfg = [pscustomobject]@{ TargetLevel = 100; LastPickDir = ''; AutoCheckUpdates = $false; AutoUpdate = $false; AmdEnabled = $true; LogLevel = 'Info'; FirstRunDone = $false; Apps = @() }
     $cfg | Add-Member -NotePropertyName Tweaks -NotePropertyValue ([pscustomobject]@{ PowerPlan = $false; PointerAccel = $false; LowerBackground = $false; BackgroundApps = 'chrome, msedge, firefox, discord, spotify, onedrive'; SavedPowerScheme = '' })
     $cfg | Add-Member -NotePropertyName Cs2 -NotePropertyValue ([pscustomobject]@{ LaunchOptions = [string[]]@(); UseFpsMax = $false; FpsMax = 0; Vulkan = $false; ExtraLaunch = ''; AutoexecCmds = [string[]]@(); CustomAutoexec = '' })
+    $cfg | Add-Member -NotePropertyName Crosshair -NotePropertyValue ([pscustomobject]@{ Enabled = $false; Style = 4; Size = 2.0; Thickness = 0.5; Gap = -1.0; Outline = $false; OutlineThickness = 1.0; Dot = $false; TStyle = $false; Color = 1; R = 50; G = 250; B = 50; Alpha = 255 })
+    $cfg | Add-Member -NotePropertyName Viewmodel -NotePropertyValue ([pscustomobject]@{ Enabled = $false; Fov = 68.0; X = 2.5; Y = 0.0; Z = -1.5 })
     $cfg | Add-Member -NotePropertyName Network -NotePropertyValue ([pscustomobject]@{ Target = '1.1.1.1' })
     if (Test-Path $script:ConfigPath) {
         try {
@@ -414,7 +416,7 @@ function Load-Config {
                 if ($lv) { $cfg.LogLevel = [string]$lv }
             }
             Set-LogLevel $cfg.LogLevel
-            foreach ($secName in @('Tweaks', 'Cs2', 'Network')) {
+            foreach ($secName in @('Tweaks', 'Cs2', 'Crosshair', 'Viewmodel', 'Network')) {
                 $rawSec = $raw.$secName
                 if (-not $rawSec) { continue }
                 foreach ($prop in @($cfg.$secName.PSObject.Properties)) {
@@ -422,7 +424,8 @@ function Load-Config {
                     if ($null -eq $rv) { continue }
                     $cur = $prop.Value
                     if ($cur -is [bool]) { $cfg.$secName.($prop.Name) = [bool]$rv }
-                    elseif ($cur -is [int]) { $cfg.$secName.($prop.Name) = [int]$rv }
+                    elseif ($cur -is [int]) { $cfg.$secName.($prop.Name) = [int][Math]::Round([double]$rv) }
+                    elseif ($cur -is [double]) { $cfg.$secName.($prop.Name) = [double]$rv }
                     elseif ($cur -is [string[]]) { $cfg.$secName.($prop.Name) = [string[]]@($rv | ForEach-Object { [string]$_ }) }
                     else { $cfg.$secName.($prop.Name) = [string]$rv }
                 }
@@ -3958,13 +3961,15 @@ $script:PageInfo = @{
     Dashboard = @{ Title = 'Dashboard';        Sub = 'What cs2tility is doing right now.' }
     Apps      = @{ Title = 'Apps';             Sub = 'Programs to watch: vibrance, CPU cores and priority per app.' }
     CS2       = @{ Title = 'Counter-Strike 2'; Sub = 'Launch options, autoexec.cfg, folders and settings backup.' }
+    Crosshair = @{ Title = 'Crosshair';        Sub = 'Design your crosshair with a live preview and load popular presets.' }
+    Viewmodel = @{ Title = 'Viewmodel & FOV';  Sub = 'Weapon FOV and position with a preview and pro presets.' }
     Tweaks    = @{ Title = 'Tweaks';           Sub = 'Well-known Windows gaming tweaks. Everything here can be undone.' }
     Network   = @{ Title = 'Network';          Sub = 'Live latency, jitter and packet loss.' }
     Regions   = @{ Title = 'Regions';          Sub = 'Choose which Valve datacenters CS2 may use.' }
     Logs      = @{ Title = 'Logs';             Sub = 'What cs2tility has been doing.' }
     About     = @{ Title = 'About';            Sub = '' }
 }
-$script:NavOrder = @('Dashboard', 'Apps', 'CS2', 'Tweaks', 'Network', 'Regions', 'Logs', 'Settings', 'About')
+$script:NavOrder = @('Dashboard', 'Apps', 'CS2', 'Crosshair', 'Viewmodel', 'Tweaks', 'Network', 'Regions', 'Logs', 'Settings', 'About')
 
 function Show-Page([string]$Name) {
     if (-not $script:Pages.ContainsKey($Name)) { return }
@@ -4046,7 +4051,7 @@ function Initialize-Shell {
 
     $y = 90
     foreach ($key in $script:NavOrder) {
-        $label = switch ($key) { 'CS2' { 'Counter-Strike 2' } default { $key } }
+        $label = switch ($key) { 'CS2' { 'Counter-Strike 2' } 'Viewmodel' { 'Viewmodel / FOV' } default { $key } }
         $b = New-Object System.Windows.Forms.Button
         $b.SetBounds(0, $y, $navW, 42)
         $b.Text = '    ' + $label
@@ -4109,7 +4114,7 @@ function Initialize-Shell {
 
     $form.Controls.AddRange(@($script:UiHost, $hdr, $nav, $ftr))
 
-    foreach ($builder in @('Build-DashboardPage', 'Build-AppsPage', 'Build-Cs2Page', 'Build-TweaksPage', 'Build-NetworkPage', 'Build-RegionsPage', 'Build-LogsPage', 'Build-AboutPage')) {
+    foreach ($builder in @('Build-DashboardPage', 'Build-AppsPage', 'Build-Cs2Page', 'Build-CrosshairPage', 'Build-ViewmodelPage', 'Build-TweaksPage', 'Build-NetworkPage', 'Build-RegionsPage', 'Build-LogsPage', 'Build-AboutPage')) {
         try { & $builder } catch { Write-Log "UI page failed ($builder): $($_.Exception.Message)" }
     }
 
@@ -4470,6 +4475,8 @@ function Get-AutoexecText {
     }
     $custom = ([string]$script:Config.Cs2.CustomAutoexec) -split "`r?`n"
     foreach ($c in $custom) { if ($c.Trim()) { $lines += $c.Trim() } }
+    if ([bool]$script:Config.Crosshair.Enabled) { $lines += '// crosshair'; $lines += @(Get-CrosshairCommands) }
+    if ([bool]$script:Config.Viewmodel.Enabled) { $lines += '// viewmodel'; $lines += @(Get-ViewmodelCommands) }
     $lines += 'host_writeconfig'
     return ($lines -join "`r`n") + "`r`n"
 }
@@ -5011,6 +5018,635 @@ function Build-AboutPage {
     $c.Controls.Add((New-UiLabel "Settings and logs: $($script:AppDir)" 22 248 ($W - 44) 22 9.5 $false $script:C.Muted))
     $c.Controls.Add((New-UiLabel 'Not affiliated with Valve, NVIDIA, AMD or Microsoft. Use at your own risk; every tweak can be reversed from this app.' 22 280 ($W - 44) 36 9 $false $script:C.Muted))
     $page.Controls.Add($c)
+}
+
+# ---------- Crosshair + viewmodel / FOV ----------
+# CS2 locks the world FOV at 90 in matchmaking, Premier and FACEIT. Only the weapon (viewmodel) FOV can be changed: 54-68.
+$script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
+$script:XhBusy = $false
+
+function Format-Num($v) { return ([double]$v).ToString('0.##', $script:Inv) }
+
+function Convert-ToCfgType($Current, $Value) {
+    if ($Current -is [bool]) { return [bool]$Value }
+    if ($Current -is [int]) { return [int][Math]::Round([double]$Value) }
+    if ($Current -is [double]) { return [double]$Value }
+    return [string]$Value
+}
+
+function Get-CrosshairCommands {
+    $x = $script:Config.Crosshair
+    $o = if ([bool]$x.Outline) { 1 } else { 0 }
+    $d = if ([bool]$x.Dot) { 1 } else { 0 }
+    $t = if ([bool]$x.TStyle) { 1 } else { 0 }
+    return @(
+        "cl_crosshairstyle $([int]$x.Style)",
+        "cl_crosshairsize $(Format-Num $x.Size)",
+        "cl_crosshairthickness $(Format-Num $x.Thickness)",
+        "cl_crosshairgap $(Format-Num $x.Gap)",
+        'cl_crosshairgap_useweaponvalue 0',
+        "cl_crosshair_drawoutline $o",
+        "cl_crosshair_outlinethickness $(Format-Num $x.OutlineThickness)",
+        "cl_crosshairdot $d",
+        "cl_crosshair_t $t",
+        "cl_crosshaircolor $([int]$x.Color)",
+        "cl_crosshaircolor_r $([int]$x.R)",
+        "cl_crosshaircolor_g $([int]$x.G)",
+        "cl_crosshaircolor_b $([int]$x.B)",
+        'cl_crosshairusealpha 1',
+        "cl_crosshairalpha $([int]$x.Alpha)"
+    )
+}
+
+function Get-ViewmodelCommands {
+    $v = $script:Config.Viewmodel
+    return @(
+        "viewmodel_fov $(Format-Num $v.Fov)",
+        "viewmodel_offset_x $(Format-Num $v.X)",
+        "viewmodel_offset_y $(Format-Num $v.Y)",
+        "viewmodel_offset_z $(Format-Num $v.Z)"
+    )
+}
+
+# Presets. Pro settings change often and sites disagree, so crosshairs are marked approximate.
+$script:XhPresets = @(
+    @{ Name = 'donk (approx.)';   Note = 'Tiny static green cross, no dot, tight gap. Reported by several sites; he changes it from time to time.';
+       V = @{ Style = 4; Size = 1.5; Thickness = 0.0; Gap = -3.0; Outline = $false; OutlineThickness = 1.0; Dot = $false; TStyle = $false; Color = 5; R = 0; G = 255; B = 0; Alpha = 255 } },
+    @{ Name = 'm0NESY (approx.)'; Note = 'Small static cross with a center dot. Sites list different colours and sizes for him; this follows bo3.gg.';
+       V = @{ Style = 4; Size = 1.5; Thickness = 0.5; Gap = -3.0; Outline = $false; OutlineThickness = 1.0; Dot = $true; TStyle = $false; Color = 1; R = 50; G = 250; B = 50; Alpha = 255 } },
+    @{ Name = 'Classic green';    Note = 'Medium static cross in the classic green, a common starting point.';
+       V = @{ Style = 4; Size = 2.0; Thickness = 0.5; Gap = -1.0; Outline = $false; OutlineThickness = 1.0; Dot = $false; TStyle = $false; Color = 1; R = 50; G = 250; B = 50; Alpha = 255 } },
+    @{ Name = 'Cyan with outline'; Note = 'Easy to see on every map thanks to the outline.';
+       V = @{ Style = 4; Size = 2.5; Thickness = 1.0; Gap = -2.0; Outline = $true; OutlineThickness = 1.0; Dot = $false; TStyle = $false; Color = 4; R = 50; G = 250; B = 250; Alpha = 255 } },
+    @{ Name = 'Dot only';         Note = 'Just a center dot (no arms).';
+       V = @{ Style = 4; Size = 0.0; Thickness = 1.0; Gap = -5.0; Outline = $true; OutlineThickness = 1.0; Dot = $true; TStyle = $false; Color = 1; R = 50; G = 250; B = 50; Alpha = 255 } },
+    @{ Name = 'CS2 default';      Note = 'Roughly the game default (dynamic style, green).';
+       V = @{ Style = 2; Size = 5.0; Thickness = 0.5; Gap = -1.0; Outline = $true; OutlineThickness = 1.0; Dot = $false; TStyle = $false; Color = 1; R = 50; G = 250; B = 50; Alpha = 255 } }
+)
+
+$script:VmPresets = @(
+    @{ Name = 'Pro standard (donk, m0NESY, NiKo)'; Note = 'The values these players are listed with on every site I checked: FOV 68, X 2.5, Y 0, Z -1.5.'; V = @{ Fov = 68.0; X = 2.5; Y = 0.0; Z = -1.5 } },
+    @{ Name = 'Out of the way';                    Note = 'Smallest gun that CS2 allows, pushed to the lower right so it blocks the least.'; V = @{ Fov = 68.0; X = 2.5; Y = -2.0; Z = -2.0 } },
+    @{ Name = 'Big and close';                     Note = 'Low FOV makes the weapon large and close to the screen.'; V = @{ Fov = 54.0; X = 1.0; Y = 1.0; Z = -1.0 } },
+    @{ Name = 'CS2 default';                       Note = 'The game default.'; V = @{ Fov = 60.0; X = 1.0; Y = 1.0; Z = -1.0 } }
+)
+
+function Apply-PresetValues($Section, [hashtable]$Values) {
+    foreach ($k in @($Values.Keys)) {
+        $prop = $Section.PSObject.Properties[$k]
+        if ($prop) { $Section.$k = Convert-ToCfgType $prop.Value $Values[$k] }
+    }
+}
+
+# --- importing pasted console text (cl_crosshair... / viewmodel_... lines) ---
+function Import-ConsoleText([string]$Text) {
+    $xmap = @{ cl_crosshairstyle = 'Style'; cl_crosshairsize = 'Size'; cl_crosshairthickness = 'Thickness'; cl_crosshairgap = 'Gap';
+               cl_crosshair_drawoutline = 'Outline'; cl_crosshair_outlinethickness = 'OutlineThickness'; cl_crosshairdot = 'Dot'; cl_crosshair_t = 'TStyle';
+               cl_crosshaircolor = 'Color'; cl_crosshaircolor_r = 'R'; cl_crosshaircolor_g = 'G'; cl_crosshaircolor_b = 'B'; cl_crosshairalpha = 'Alpha' }
+    $vmap = @{ viewmodel_fov = 'Fov'; viewmodel_offset_x = 'X'; viewmodel_offset_y = 'Y'; viewmodel_offset_z = 'Z' }
+    $nx = 0; $nv = 0
+    foreach ($m in [regex]::Matches($Text, '(?i)\b(cl_crosshair\w*|viewmodel_\w+)\s+"?(-?\d+(?:[.,]\d+)?)"?')) {
+        $name = $m.Groups[1].Value.ToLowerInvariant()
+        $val = [double]::Parse($m.Groups[2].Value.Replace(',', '.'), $script:Inv)
+        if ($xmap.ContainsKey($name)) {
+            $p = $script:Config.Crosshair.PSObject.Properties[$xmap[$name]]
+            $script:Config.Crosshair.($xmap[$name]) = Convert-ToCfgType $p.Value $val
+            $nx++
+        } elseif ($vmap.ContainsKey($name)) {
+            $p = $script:Config.Viewmodel.PSObject.Properties[$vmap[$name]]
+            $script:Config.Viewmodel.($vmap[$name]) = Convert-ToCfgType $p.Value $val
+            $nv++
+        }
+    }
+    $vm = $script:Config.Viewmodel
+    $vm.Fov = [Math]::Max(54.0, [Math]::Min(68.0, [double]$vm.Fov))
+    $vm.X = [Math]::Max(-2.5, [Math]::Min(2.5, [double]$vm.X))
+    $vm.Y = [Math]::Max(-2.0, [Math]::Min(2.0, [double]$vm.Y))
+    $vm.Z = [Math]::Max(-2.0, [Math]::Min(2.0, [double]$vm.Z))
+    Save-Config
+    return @{ Crosshair = $nx; Viewmodel = $nv }
+}
+
+function Show-ImportDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Import crosshair / viewmodel commands'
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.ClientSize = New-Object System.Drawing.Size(560, 330)
+    $dlg.Font = New-UiFont 9.5 $false
+    $lbl = New-UiLabel 'Paste console commands (for example from a pro-settings site). Lines such as cl_crosshairsize 2; cl_crosshairgap -3; viewmodel_fov 68 are recognised, everything else is ignored.' 14 12 532 44 9.5
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Multiline = $true
+    $txt.ScrollBars = 'Vertical'
+    $txt.SetBounds(14, 62, 532, 210)
+    $txt.Font = New-UiFont 9.5 $false 'Consolas'
+    $ok = New-UiButton 'Import' 366 284 90 32 $true
+    $cancel = New-UiButton 'Cancel' 462 284 84 32
+    $ok.Add_Click({ $dlg.Tag = $txt.Text; $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK })
+    $cancel.Add_Click({ $dlg.DialogResult = [System.Windows.Forms.DialogResult]::Cancel })
+    $dlg.Controls.AddRange(@($lbl, $txt, $ok, $cancel))
+    $dlg.AcceptButton = $null
+    $result = $null
+    if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { $result = [string]$dlg.Tag }
+    $dlg.Dispose()
+    return $result
+}
+
+# --- colours and preview ---
+function Get-XhRgb($x) {
+    switch ([int]$x.Color) {
+        0 { return @(250, 50, 50) }
+        1 { return @(50, 250, 50) }
+        2 { return @(230, 230, 50) }
+        3 { return @(50, 50, 250) }
+        4 { return @(50, 250, 250) }
+        default { return @([int]$x.R, [int]$x.G, [int]$x.B) }
+    }
+}
+
+function Fill-Rect($g, $brush, [double]$X, [double]$Y, [double]$W, [double]$H) {
+    $g.FillRectangle($brush, [int][Math]::Round($X), [int][Math]::Round($Y), [int][Math]::Max(1, [Math]::Round($W)), [int][Math]::Max(1, [Math]::Round($H)))
+}
+
+function Paint-Crosshair($g, $size, $x) {
+    $g.SmoothingMode = 'None'
+    $bgName = [string]$script:Ui.Xh.Bg.SelectedItem
+    $bg = switch ($bgName) {
+        'Sky'   { New-Color '#7FA6C9' }
+        'Wall'  { New-Color '#B8B2A6' }
+        'Grass' { New-Color '#5A7A45' }
+        'White' { New-Color '#F0F0F0' }
+        default { New-Color '#1B1F26' }
+    }
+    $g.Clear($bg)
+
+    $k = [double]$script:Ui.Xh.Zoom.Value
+    $cx = [Math]::Floor($size.Width / 2)
+    $cy = [Math]::Floor($size.Height / 2)
+    $len = [Math]::Max(0.0, [double]$x.Size) * 2 * $k
+    $th = [Math]::Max(1.0, [Math]::Round([double]$x.Thickness * 2)) * $k
+    $off = ([double]$x.Gap + 4) * $k
+    $ot = if ([bool]$x.Outline) { [Math]::Max(1.0, [double]$x.OutlineThickness) * $k } else { 0.0 }
+    $rgb = Get-XhRgb $x
+    $alpha = [Math]::Max(0, [Math]::Min(255, [int]$x.Alpha))
+    $fill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb($alpha, $rgb[0], $rgb[1], $rgb[2]))
+    $line = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb($alpha, 0, 0, 0))
+
+    # arms as { x, y, w, h } rectangles
+    $rects = @()
+    if ($len -gt 0) {
+        $rects += , @(($cx - $off - $len), ($cy - $th / 2), $len, $th)       # left
+        $rects += , @(($cx + $off), ($cy - $th / 2), $len, $th)              # right
+        $rects += , @(($cx - $th / 2), ($cy + $off), $th, $len)              # bottom
+        if (-not [bool]$x.TStyle) { $rects += , @(($cx - $th / 2), ($cy - $off - $len), $th, $len) }   # top
+    }
+    if ([bool]$x.Dot) { $rects += , @(($cx - $th / 2), ($cy - $th / 2), $th, $th) }
+
+    if ($ot -gt 0) {
+        foreach ($r in $rects) { Fill-Rect $g $line ($r[0] - $ot) ($r[1] - $ot) ($r[2] + 2 * $ot) ($r[3] + 2 * $ot) }
+    }
+    foreach ($r in $rects) { Fill-Rect $g $fill $r[0] $r[1] $r[2] $r[3] }
+    $fill.Dispose(); $line.Dispose()
+}
+
+function Paint-Viewmodel($g, $size, $v) {
+    $g.SmoothingMode = 'AntiAlias'
+    $w = [double]$size.Width
+    $h = [double]$size.Height
+    $sky = New-Object System.Drawing.SolidBrush((New-Color '#86A9C8'))
+    $floor = New-Object System.Drawing.SolidBrush((New-Color '#6F6A60'))
+    $g.FillRectangle($sky, 0, 0, [int]$w, [int]($h * 0.55))
+    $g.FillRectangle($floor, 0, [int]($h * 0.55), [int]$w, [int]($h * 0.45) + 1)
+    $sky.Dispose(); $floor.Dispose()
+
+    $cx = $w / 2
+    $cy = $h / 2
+    $cp = New-Object System.Drawing.Pen((New-Color '#32FA32'), 2)
+    $g.DrawLine($cp, [single]($cx - 9), [single]$cy, [single]($cx - 3), [single]$cy)
+    $g.DrawLine($cp, [single]($cx + 3), [single]$cy, [single]($cx + 9), [single]$cy)
+    $g.DrawLine($cp, [single]$cx, [single]($cy - 9), [single]$cx, [single]($cy - 3))
+    $g.DrawLine($cp, [single]$cx, [single]($cy + 3), [single]$cx, [single]($cy + 9))
+    $cp.Dispose()
+
+    # Schematic only: higher FOV = smaller, X moves right, Y moves toward the screen, Z moves up
+    $fov = [Math]::Max(54.0, [Math]::Min(68.0, [double]$v.Fov))
+    $sc = (60.0 / $fov) * (1.0 + [double]$v.Y * 0.07)
+    $ax = $w * 0.66 + [double]$v.X * $w * 0.045
+    $ay = $h * 0.80 - [double]$v.Z * $h * 0.045
+    $dx = $cx - $ax
+    $dy = $cy - $ay
+    $d = [Math]::Sqrt($dx * $dx + $dy * $dy)
+    if ($d -lt 1) { $d = 1 }
+    $ux = $dx / $d
+    $uy = $dy / $d
+    $u = $h / 270.0 * $sc
+
+    $hand = New-Object System.Drawing.SolidBrush((New-Color '#C99A78'))
+    $g.FillEllipse($hand, [single]($ax - 26 * $u), [single]($ay - 8 * $u), [single](60 * $u), [single](40 * $u))
+    $hand.Dispose()
+
+    $body = New-Object System.Drawing.Pen((New-Color '#2B2F36'), [single](24 * $u))
+    $body.StartCap = 'Round'; $body.EndCap = 'Round'
+    $g.DrawLine($body, [single]$ax, [single]$ay, [single]($ax + $ux * 120 * $u), [single]($ay + $uy * 120 * $u))
+    $body.Dispose()
+    $barrel = New-Object System.Drawing.Pen((New-Color '#454B55'), [single](9 * $u))
+    $barrel.EndCap = 'Round'
+    $g.DrawLine($barrel, [single]($ax + $ux * 100 * $u), [single]($ay + $uy * 100 * $u), [single]($ax + $ux * 230 * $u), [single]($ay + $uy * 230 * $u))
+    $barrel.Dispose()
+    $mag = New-Object System.Drawing.Pen((New-Color '#1E2127'), [single](14 * $u))
+    $g.DrawLine($mag, [single]($ax + $ux * 70 * $u), [single]($ay + $uy * 70 * $u + 6 * $u), [single]($ax + $ux * 62 * $u), [single]($ay + $uy * 62 * $u + 44 * $u))
+    $mag.Dispose()
+}
+
+# --- crosshair page ---
+function New-UiNum([double]$Min, [double]$Max, [double]$Step, [int]$Dec, [int]$X, [int]$Y, [int]$W = 90) {
+    $n = New-Object System.Windows.Forms.NumericUpDown
+    $n.DecimalPlaces = $Dec
+    $n.Minimum = [decimal]$Min
+    $n.Maximum = [decimal]$Max
+    $n.Increment = [decimal]$Step
+    $n.SetBounds($X, $Y, $W, 26)
+    return $n
+}
+
+function Set-NumValue($n, $v) {
+    $d = [decimal][Math]::Max([double]$n.Minimum, [Math]::Min([double]$n.Maximum, [double]$v))
+    $n.Value = $d
+}
+
+function Update-XhFromControls {
+    if ($script:XhBusy) { return }
+    $c = $script:Ui.Xh
+    $x = $script:Config.Crosshair
+    if ($null -eq $c.Style.SelectedItem -or $c.Color.SelectedIndex -lt 0) { return }
+    $x.Enabled = [bool]$c.Enabled.Checked
+    $x.Style = [int](([string]$c.Style.SelectedItem).Split(' ')[0])
+    $x.Size = [double]$c.Size.Value
+    $x.Thickness = [double]$c.Thickness.Value
+    $x.Gap = [double]$c.Gap.Value
+    $x.Outline = [bool]$c.Outline.Checked
+    $x.OutlineThickness = [double]$c.OutlineThickness.Value
+    $x.Dot = [bool]$c.Dot.Checked
+    $x.TStyle = [bool]$c.TStyle.Checked
+    $x.Color = [int]$c.Color.SelectedIndex
+    $x.Alpha = [int]$c.Alpha.Value
+    Save-Config
+    Sync-XhSwatch
+    $script:Ui.XhPreview.Invalidate()
+}
+
+function Sync-XhSwatch {
+    $rgb = Get-XhRgb $script:Config.Crosshair
+    $script:Ui.Xh.Swatch.BackColor = [System.Drawing.Color]::FromArgb($rgb[0], $rgb[1], $rgb[2])
+}
+
+function Set-XhControls {
+    $c = $script:Ui.Xh
+    if (-not $c -or -not $c.Style) { return }
+    $x = $script:Config.Crosshair
+    $script:XhBusy = $true
+    try {
+        $c.Enabled.Checked = [bool]$x.Enabled
+        $idx = -1
+        for ($i = 0; $i -lt $c.Style.Items.Count; $i++) { if ([int](([string]$c.Style.Items[$i]).Split(' ')[0]) -eq [int]$x.Style) { $idx = $i } }
+        if ($idx -lt 0) { [void]$c.Style.Items.Add("$([int]$x.Style) - Custom"); $idx = $c.Style.Items.Count - 1 }
+        $c.Style.SelectedIndex = $idx
+        Set-NumValue $c.Size $x.Size
+        Set-NumValue $c.Thickness $x.Thickness
+        Set-NumValue $c.Gap $x.Gap
+        $c.Outline.Checked = [bool]$x.Outline
+        Set-NumValue $c.OutlineThickness $x.OutlineThickness
+        $c.Dot.Checked = [bool]$x.Dot
+        $c.TStyle.Checked = [bool]$x.TStyle
+        $c.Color.SelectedIndex = [Math]::Max(0, [Math]::Min(5, [int]$x.Color))
+        Set-NumValue $c.Alpha $x.Alpha
+    } finally { $script:XhBusy = $false }
+    Sync-XhSwatch
+    $script:Ui.XhPreview.Invalidate()
+}
+
+function Build-CrosshairPage {
+    $page = New-UiPage 'Crosshair'
+    $U = $script:Ui
+    $U.Xh = @{}
+    $c = $U.Xh
+
+    $left = New-UiCard 'Crosshair' 24 16 470 560
+    $left.Anchor = 'Top,Left'
+    $c.Enabled = New-UiCheck 'Write these crosshair commands into autoexec.cfg' 16 42 430
+    $c.Enabled.Font = New-UiFont 9.5 $true
+    $left.Controls.Add($c.Enabled)
+
+    $rows = @(
+        @{ K = 'Style'; T = 'Style' }, @{ K = 'Size'; T = 'Size' }, @{ K = 'Thickness'; T = 'Thickness' }, @{ K = 'Gap'; T = 'Gap' },
+        @{ K = 'Outline'; T = 'Outline' }, @{ K = 'OutlineThickness'; T = 'Outline thickness' }, @{ K = 'Dot'; T = 'Center dot' },
+        @{ K = 'TStyle'; T = 'T-style (no top arm)' }, @{ K = 'Color'; T = 'Color' }, @{ K = 'Alpha'; T = 'Opacity (0-255)' }
+    )
+    $y = 82
+    foreach ($r in $rows) {
+        $left.Controls.Add((New-UiLabel $r.T 16 ($y + 3) 170 22 9.5))
+        switch ($r.K) {
+            'Style' {
+                $c.Style = New-Object System.Windows.Forms.ComboBox
+                $c.Style.DropDownStyle = 'DropDownList'
+                $c.Style.SetBounds(190, $y, 250, 26)
+                foreach ($s in @('4 - Classic static (most used)', '3 - Classic dynamic', '2 - Classic', '1 - Default static', '0 - Default', '5 - Legacy')) { [void]$c.Style.Items.Add($s) }
+                $left.Controls.Add($c.Style)
+            }
+            'Size'             { $c.Size = New-UiNum 0 20 0.5 1 190 $y; $left.Controls.Add($c.Size) }
+            'Thickness'        { $c.Thickness = New-UiNum 0 6 0.5 1 190 $y; $left.Controls.Add($c.Thickness) }
+            'Gap'              { $c.Gap = New-UiNum -10 10 0.5 1 190 $y; $left.Controls.Add($c.Gap) }
+            'Outline'          { $c.Outline = New-UiCheck 'Draw outline' 190 $y 200; $left.Controls.Add($c.Outline) }
+            'OutlineThickness' { $c.OutlineThickness = New-UiNum 0 3 0.5 1 190 $y; $left.Controls.Add($c.OutlineThickness) }
+            'Dot'              { $c.Dot = New-UiCheck 'Show dot' 190 $y 200; $left.Controls.Add($c.Dot) }
+            'TStyle'           { $c.TStyle = New-UiCheck 'T-style' 190 $y 200; $left.Controls.Add($c.TStyle) }
+            'Color' {
+                $c.Color = New-Object System.Windows.Forms.ComboBox
+                $c.Color.DropDownStyle = 'DropDownList'
+                $c.Color.SetBounds(190, $y, 120, 26)
+                foreach ($s in @('Red', 'Green', 'Yellow', 'Blue', 'Cyan', 'Custom')) { [void]$c.Color.Items.Add($s) }
+                $c.Swatch = New-Object System.Windows.Forms.Panel
+                $c.Swatch.SetBounds(318, ($y + 1), 24, 24)
+                $c.Swatch.BorderStyle = 'FixedSingle'
+                $pick = New-UiButton 'Pick color...' 350 ($y - 2) 100 30
+                $pick.Add_Click({
+                    $cd = New-Object System.Windows.Forms.ColorDialog
+                    $cd.FullOpen = $true
+                    $cur = Get-XhRgb $script:Config.Crosshair
+                    $cd.Color = [System.Drawing.Color]::FromArgb($cur[0], $cur[1], $cur[2])
+                    if ($cd.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+                        $script:Config.Crosshair.R = [int]$cd.Color.R
+                        $script:Config.Crosshair.G = [int]$cd.Color.G
+                        $script:Config.Crosshair.B = [int]$cd.Color.B
+                        $script:Config.Crosshair.Color = 5
+                        Set-XhControls
+                        Update-XhFromControls
+                    }
+                    $cd.Dispose()
+                })
+                $left.Controls.AddRange(@($c.Color, $c.Swatch, $pick))
+            }
+            'Alpha' { $c.Alpha = New-UiNum 0 255 5 0 190 $y; $left.Controls.Add($c.Alpha) }
+        }
+        $y += 34
+    }
+
+    # presets
+    $left.Controls.Add((New-UiLabel 'Presets' 16 ($y + 10) 100 22 10 $true))
+    $c.Preset = New-Object System.Windows.Forms.ComboBox
+    $c.Preset.DropDownStyle = 'DropDownList'
+    $c.Preset.SetBounds(16, ($y + 38), 270, 26)
+    foreach ($p in $script:XhPresets) { [void]$c.Preset.Items.Add($p.Name) }
+    $c.Preset.SelectedIndex = 0
+    $bLoad = New-UiButton 'Load preset' 294 ($y + 35) 110 32 $true
+    $c.PresetNote = New-UiLabel '' 16 ($y + 74) 438 44 9 $false $script:C.Muted
+    $c.PresetNote.Text = $script:XhPresets[0].Note
+    $c.Preset.Add_SelectedIndexChanged({
+        $i = $script:Ui.Xh.Preset.SelectedIndex
+        if ($i -ge 0) { $script:Ui.Xh.PresetNote.Text = $script:XhPresets[$i].Note }
+    })
+    $bLoad.Add_Click({
+        $i = $script:Ui.Xh.Preset.SelectedIndex
+        if ($i -lt 0) { return }
+        Apply-PresetValues $script:Config.Crosshair $script:XhPresets[$i].V
+        $script:Config.Crosshair.Enabled = $true
+        Save-Config
+        Set-XhControls
+    })
+    $left.Controls.AddRange(@($c.Preset, $bLoad, $c.PresetNote))
+    $left.Height = $y + 130
+    $page.Controls.Add($left)
+
+    # right: preview
+    $right = New-UiCard 'Preview' 510 16 420 420
+    $right.Anchor = 'Top,Left'
+    $U.XhPreview = New-Object System.Windows.Forms.PictureBox
+    $U.XhPreview.SetBounds(16, 46, 388, 270)
+    Set-DoubleBuffered $U.XhPreview
+    $U.XhPreview.Add_Paint({ param($s, $e) try { Paint-Crosshair $e.Graphics $s.ClientSize $script:Config.Crosshair } catch { } })
+    $right.Controls.Add($U.XhPreview)
+    $right.Controls.Add((New-UiLabel 'Background' 16 330 90 22 9.5))
+    $c.Bg = New-Object System.Windows.Forms.ComboBox
+    $c.Bg.DropDownStyle = 'DropDownList'
+    $c.Bg.SetBounds(106, 327, 110, 26)
+    foreach ($s in @('Dark', 'Sky', 'Wall', 'Grass', 'White')) { [void]$c.Bg.Items.Add($s) }
+    $c.Bg.SelectedIndex = 0
+    $right.Controls.Add((New-UiLabel 'Zoom' 236 330 50 22 9.5))
+    $c.Zoom = New-UiNum 1 10 1 0 286 327 70
+    $c.Zoom.Value = 4
+    $right.Controls.AddRange(@($c.Bg, $c.Zoom))
+    $right.Controls.Add((New-UiLabel 'Approximate: sizes are scaled like a 1080p screen and magnified by the zoom. Dynamic styles are drawn as static. The in-game result can differ slightly.' 16 362 388 46 8.5 $false $script:C.Muted))
+    $page.Controls.Add($right)
+
+    $act = New-UiCard 'Apply' 510 ($right.Bottom + 16) 420 170
+    $bCopy = New-UiButton 'Copy console commands' 16 46 190 34 $true
+    $bImp = New-UiButton 'Import pasted commands...' 214 46 190 34
+    $bWrite = New-UiButton 'Write autoexec.cfg now' 16 90 190 34
+    $bCopy.Add_Click({
+        try {
+            [System.Windows.Forms.Clipboard]::SetText(((Get-CrosshairCommands) -join '; '))
+            Show-Info 'Copied. In CS2 open the console, paste and press Enter to try it right away.'
+        } catch { }
+    })
+    $bImp.Add_Click({
+        $t = Show-ImportDialog
+        if ($null -ne $t) {
+            $r = Import-ConsoleText $t
+            Set-XhControls
+            Set-VmControls
+            Show-Info "Imported $($r.Crosshair) crosshair and $($r.Viewmodel) viewmodel value(s)."
+        }
+    })
+    $bWrite.Add_Click({ Write-AutoexecFile })
+    $act.Controls.AddRange(@($bCopy, $bImp, $bWrite))
+    $act.Controls.Add((New-UiLabel 'Tick "Write these crosshair commands" on the left first. CS2 runs autoexec.cfg at startup, so it overrides the crosshair saved in your Steam account.' 16 130 388 36 8.5 $false $script:C.Muted))
+    $page.Controls.Add($act)
+
+    $h = { Update-XhFromControls }
+    foreach ($n in @('Size', 'Thickness', 'Gap', 'OutlineThickness', 'Alpha')) { $c[$n].Add_ValueChanged($h) }
+    foreach ($n in @('Enabled', 'Outline', 'Dot', 'TStyle')) { $c[$n].Add_CheckedChanged($h) }
+    foreach ($n in @('Style', 'Color')) { $c[$n].Add_SelectedIndexChanged($h) }
+    $c.Bg.Add_SelectedIndexChanged({ $script:Ui.XhPreview.Invalidate() })
+    $c.Zoom.Add_ValueChanged({ $script:Ui.XhPreview.Invalidate() })
+
+    Set-XhControls
+    $script:PageOnShow['Crosshair'] = { Set-XhControls }
+}
+
+# --- viewmodel / FOV page ---
+function Update-VmCmdText {
+    if ($script:Ui.VmCmd) { $script:Ui.VmCmd.Text = ((Get-ViewmodelCommands) -join '; ') }
+}
+
+# Dragging the gun in the preview: left-drag moves it (X / Z), mouse wheel changes FOV, Shift + wheel changes Y
+$script:VmDrag = $null
+
+function Get-VmAnchor($size, $v) {
+    return @{ X = ($size.Width * 0.66 + [double]$v.X * $size.Width * 0.045); Y = ($size.Height * 0.80 - [double]$v.Z * $size.Height * 0.045) }
+}
+
+function Move-VmTo($size, [double]$px, [double]$py) {
+    $v = $script:Config.Viewmodel
+    $x = ($px - $size.Width * 0.66) / ($size.Width * 0.045)
+    $z = ($size.Height * 0.80 - $py) / ($size.Height * 0.045)
+    $v.X = [Math]::Round([Math]::Max(-2.5, [Math]::Min(2.5, $x)), 2)
+    $v.Z = [Math]::Round([Math]::Max(-2.0, [Math]::Min(2.0, $z)), 2)
+    Set-VmControls
+}
+
+function Update-VmFromControls {
+    if ($script:XhBusy) { return }
+    $c = $script:Ui.Vm
+    $v = $script:Config.Viewmodel
+    $v.Enabled = [bool]$c.Enabled.Checked
+    $v.Fov = [double]$c.Fov.Value
+    $v.X = [double]$c.X.Value
+    $v.Y = [double]$c.Y.Value
+    $v.Z = [double]$c.Z.Value
+    Save-Config
+    Update-VmCmdText
+    $script:Ui.VmPreview.Invalidate()
+}
+
+function Set-VmControls {
+    $c = $script:Ui.Vm
+    if (-not $c -or -not $c.Fov) { return }
+    $v = $script:Config.Viewmodel
+    $script:XhBusy = $true
+    try {
+        $c.Enabled.Checked = [bool]$v.Enabled
+        Set-NumValue $c.Fov $v.Fov
+        Set-NumValue $c.X $v.X
+        Set-NumValue $c.Y $v.Y
+        Set-NumValue $c.Z $v.Z
+    } finally { $script:XhBusy = $false }
+    Update-VmCmdText
+    $script:Ui.VmPreview.Invalidate()
+}
+
+function Build-ViewmodelPage {
+    $page = New-UiPage 'Viewmodel'
+    $U = $script:Ui
+    $U.Vm = @{}
+    $c = $U.Vm
+
+    $note = New-UiLabel 'CS2 fixes your real field of view at 90 degrees in matchmaking, Premier and FACEIT, so it cannot be changed there. What you can change is the weapon (viewmodel) FOV and where the gun sits on screen. The game limits the values to the ranges shown.' 24 12 906 44 9.5 $false $script:C.Muted
+    $page.Controls.Add($note)
+
+    $left = New-UiCard 'Viewmodel' 24 64 470 400
+    $left.Anchor = 'Top,Left'
+    $c.Enabled = New-UiCheck 'Write these viewmodel commands into autoexec.cfg' 16 42 430
+    $c.Enabled.Font = New-UiFont 9.5 $true
+    $left.Controls.Add($c.Enabled)
+    $items = @(
+        @{ K = 'Fov'; T = 'Viewmodel FOV (54 to 68)'; Min = 54; Max = 68; Step = 1; Dec = 0 },
+        @{ K = 'X'; T = 'Offset X, left / right (-2.5 to 2.5)'; Min = -2.5; Max = 2.5; Step = 0.1; Dec = 2 },
+        @{ K = 'Y'; T = 'Offset Y, back / forward (-2 to 2)'; Min = -2; Max = 2; Step = 0.1; Dec = 2 },
+        @{ K = 'Z'; T = 'Offset Z, down / up (-2 to 2)'; Min = -2; Max = 2; Step = 0.1; Dec = 2 }
+    )
+    $y = 84
+    foreach ($it in $items) {
+        $left.Controls.Add((New-UiLabel $it.T 16 ($y + 3) 270 22 9.5))
+        $c[$it.K] = New-UiNum $it.Min $it.Max $it.Step $it.Dec 330 $y 100
+        $left.Controls.Add($c[$it.K])
+        $y += 38
+    }
+    $left.Controls.Add((New-UiLabel 'Presets' 16 ($y + 10) 100 22 10 $true))
+    $c.Preset = New-Object System.Windows.Forms.ComboBox
+    $c.Preset.DropDownStyle = 'DropDownList'
+    $c.Preset.SetBounds(16, ($y + 38), 300, 26)
+    foreach ($p in $script:VmPresets) { [void]$c.Preset.Items.Add($p.Name) }
+    $c.Preset.SelectedIndex = 0
+    $bLoad = New-UiButton 'Load preset' 324 ($y + 35) 110 32 $true
+    $c.PresetNote = New-UiLabel $script:VmPresets[0].Note 16 ($y + 74) 438 44 9 $false $script:C.Muted
+    $c.Preset.Add_SelectedIndexChanged({
+        $i = $script:Ui.Vm.Preset.SelectedIndex
+        if ($i -ge 0) { $script:Ui.Vm.PresetNote.Text = $script:VmPresets[$i].Note }
+    })
+    $bLoad.Add_Click({
+        $i = $script:Ui.Vm.Preset.SelectedIndex
+        if ($i -lt 0) { return }
+        Apply-PresetValues $script:Config.Viewmodel $script:VmPresets[$i].V
+        $script:Config.Viewmodel.Enabled = $true
+        Save-Config
+        Set-VmControls
+    })
+    $left.Controls.AddRange(@($c.Preset, $bLoad, $c.PresetNote))
+    $left.Height = $y + 130
+    $page.Controls.Add($left)
+
+    $right = New-UiCard 'Preview (schematic) - drag the gun' 510 64 420 400
+    $right.Anchor = 'Top,Left'
+    $U.VmPreview = New-Object System.Windows.Forms.PictureBox
+    $U.VmPreview.SetBounds(16, 46, 388, 218)
+    Set-DoubleBuffered $U.VmPreview
+    $U.VmPreview.Add_Paint({ param($s, $e) try { Paint-Viewmodel $e.Graphics $s.ClientSize $script:Config.Viewmodel } catch { } })
+    $U.VmPreview.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $U.VmPreview.Add_MouseEnter({ $script:Ui.VmPreview.Focus() })
+    $U.VmPreview.Add_MouseDown({
+        param($s, $e)
+        if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+        $a = Get-VmAnchor $s.ClientSize $script:Config.Viewmodel
+        $script:VmDrag = @{ DX = ($e.X - $a.X); DY = ($e.Y - $a.Y) }
+        $s.Cursor = [System.Windows.Forms.Cursors]::SizeAll
+    })
+    $U.VmPreview.Add_MouseMove({
+        param($s, $e)
+        if ($script:VmDrag) { Move-VmTo $s.ClientSize ($e.X - $script:VmDrag.DX) ($e.Y - $script:VmDrag.DY) }
+    })
+    $U.VmPreview.Add_MouseUp({
+        param($s, $e)
+        if ($script:VmDrag) {
+            $script:VmDrag = $null
+            $s.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $script:Config.Viewmodel.Enabled = $true
+            Set-VmControls
+            Save-Config
+        }
+    })
+    $U.VmPreview.Add_MouseWheel({
+        param($s, $e)
+        $v = $script:Config.Viewmodel
+        if ([System.Windows.Forms.Control]::ModifierKeys -band [System.Windows.Forms.Keys]::Shift) {
+            $v.Y = [Math]::Round([Math]::Max(-2.0, [Math]::Min(2.0, [double]$v.Y + ($(if ($e.Delta -gt 0) { 0.1 } else { -0.1 })))), 2)
+        } else {
+            $v.Fov = [Math]::Max(54.0, [Math]::Min(68.0, [double]$v.Fov + ($(if ($e.Delta -gt 0) { 1 } else { -1 }))))
+        }
+        $v.Enabled = $true
+        Set-VmControls
+        Save-Config
+    })
+    $right.Controls.Add($U.VmPreview)
+    $U.VmCmd = New-Object System.Windows.Forms.TextBox
+    $U.VmCmd.SetBounds(16, 272, 388, 26)
+    $U.VmCmd.ReadOnly = $true
+    $U.VmCmd.BackColor = (New-Color '#F6F7F9')
+    $U.VmCmd.Font = New-UiFont 9 $false 'Consolas'
+    $right.Controls.Add($U.VmCmd)
+    $right.Controls.Add((New-UiLabel 'Drag the gun to move it (X / Z). Mouse wheel changes the FOV, Shift + wheel moves it back or forward (Y). The commands above update as you go and are written to autoexec.cfg once "Write these viewmodel commands" is ticked (dragging ticks it for you). The sketch shows direction and relative size, not the exact in-game model.' 16 306 388 84 8.5 $false $script:C.Muted))
+    $page.Controls.Add($right)
+
+    $act = New-UiCard 'Apply' 510 ($right.Bottom + 16) 420 130
+    $bCopy = New-UiButton 'Copy console commands' 16 46 190 34 $true
+    $bWrite = New-UiButton 'Write autoexec.cfg now' 214 46 190 34
+    $bCopy.Add_Click({
+        try {
+            [System.Windows.Forms.Clipboard]::SetText(((Get-ViewmodelCommands) -join '; '))
+            Show-Info 'Copied. In CS2 open the console, paste and press Enter to try it right away.'
+        } catch { }
+    })
+    $bWrite.Add_Click({ Write-AutoexecFile })
+    $act.Controls.AddRange(@($bCopy, $bWrite))
+    $act.Controls.Add((New-UiLabel 'Pro settings sites often also list viewmodel_presetpos; the offsets above already replace it.' 16 90 388 34 8.5 $false $script:C.Muted))
+    $page.Controls.Add($act)
+
+    $h = { Update-VmFromControls }
+    foreach ($n in @('Fov', 'X', 'Y', 'Z')) { $c[$n].Add_ValueChanged($h) }
+    $c.Enabled.Add_CheckedChanged($h)
+    Set-VmControls
+    $script:PageOnShow['Viewmodel'] = { Set-VmControls }
 }
 
 # ---------- Tray menu ----------
