@@ -341,7 +341,7 @@ public static class RegionPinger
 [Win32Console]::Hide()
 
 # ---------- Paths / config ----------
-$script:AppVersion = '4.1.1'   # bump this when you publish a new copy to GitHub
+$script:AppVersion = '4.1.2'   # bump this when you publish a new copy to GitHub
 $script:RepoUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/main/cs2tility.ps1'
 $script:IconUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/refs/heads/main/vibrance.ico'
 $script:AppDir     = Join-Path $env:LOCALAPPDATA 'cs2tility'
@@ -3860,6 +3860,7 @@ function New-UiFont([float]$Size = 9.5, [bool]$Bold = $false, [string]$Family = 
 function New-UiLabel([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, [float]$Size = 9.5, [bool]$Bold = $false, $Color = $null) {
     $l = New-Object System.Windows.Forms.Label
     $l.AutoSize = $false
+    $l.UseMnemonic = $false
     $l.Text = $Text
     $l.SetBounds($X, $Y, $W, $H)
     $l.Font = New-UiFont $Size $Bold
@@ -5088,6 +5089,8 @@ $script:VmPresets = @(
     @{ Name = 'Pro standard (donk, m0NESY, NiKo)'; Note = 'The values these players are listed with on every site I checked: FOV 68, X 2.5, Y 0, Z -1.5.'; V = @{ Fov = 68.0; X = 2.5; Y = 0.0; Z = -1.5 } },
     @{ Name = 'Out of the way';                    Note = 'Smallest gun that CS2 allows, pushed to the lower right so it blocks the least.'; V = @{ Fov = 68.0; X = 2.5; Y = -2.0; Z = -2.0 } },
     @{ Name = 'Big and close';                     Note = 'Low FOV makes the weapon large and close to the screen.'; V = @{ Fov = 54.0; X = 1.0; Y = 1.0; Z = -1.0 } },
+    @{ Name = 'Centered';                          Note = 'Gun near the middle of the screen. Less common; listed by cs2aims.'; V = @{ Fov = 68.0; X = 0.0; Y = 2.0; Z = -2.0 } },
+    @{ Name = 'Quake style';                       Note = 'Minimal view with the gun pushed away to one side, as described by bo3.gg.'; V = @{ Fov = 68.0; X = -2.0; Y = -2.0; Z = -2.0 } },
     @{ Name = 'CS2 default';                       Note = 'The game default.'; V = @{ Fov = 60.0; X = 1.0; Y = 1.0; Z = -1.0 } }
 )
 
@@ -5628,9 +5631,15 @@ function Build-ViewmodelPage {
     $right.Controls.Add((New-UiLabel 'Drag the gun to move it (X / Z). Mouse wheel changes the FOV, Shift + wheel moves it back or forward (Y). The commands above update as you go and are written to autoexec.cfg once "Write these viewmodel commands" is ticked (dragging ticks it for you). The sketch shows direction and relative size, not the exact in-game model.' 16 306 388 84 8.5 $false $script:C.Muted))
     $page.Controls.Add($right)
 
-    $act = New-UiCard 'Apply' 510 ($right.Bottom + 16) 420 130
+    $act = New-UiCard 'Apply' 510 ($right.Bottom + 16) 420 176
     $bCopy = New-UiButton 'Copy console commands' 16 46 190 34 $true
     $bWrite = New-UiButton 'Write autoexec.cfg now' 214 46 190 34
+    $bWeb = New-UiButton 'See it on a real 3D gun (opens a website)' 16 90 388 34
+    $bWeb.Add_Click({
+        $v = $script:Config.Viewmodel
+        $url = 'https://www.steamanalyst.com/tools/viewmodel-generator?fov={0}&x={1}&y={2}&z={3}' -f (Format-Num $v.Fov), (Format-Num $v.X), (Format-Num $v.Y), (Format-Num $v.Z)
+        try { Start-Process $url } catch { Show-Info "Could not open the browser:`n$url" }
+    })
     $bCopy.Add_Click({
         try {
             [System.Windows.Forms.Clipboard]::SetText(((Get-ViewmodelCommands) -join '; '))
@@ -5638,8 +5647,8 @@ function Build-ViewmodelPage {
         } catch { }
     })
     $bWrite.Add_Click({ Write-AutoexecFile })
-    $act.Controls.AddRange(@($bCopy, $bWrite))
-    $act.Controls.Add((New-UiLabel 'Pro settings sites often also list viewmodel_presetpos; the offsets above already replace it.' 16 90 388 34 8.5 $false $script:C.Muted))
+    $act.Controls.AddRange(@($bCopy, $bWrite, $bWeb))
+    $act.Controls.Add((New-UiLabel 'Pro settings sites often also list viewmodel_presetpos; the offsets above already replace it. The website is a third-party tool and receives only the four numbers.' 16 132 388 40 8.5 $false $script:C.Muted))
     $page.Controls.Add($act)
 
     $h = { Update-VmFromControls }
