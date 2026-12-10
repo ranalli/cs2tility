@@ -341,7 +341,7 @@ public static class RegionPinger
 [Win32Console]::Hide()
 
 # ---------- Paths / config ----------
-$script:AppVersion = '4.0.0'   # bump this when you publish a new copy to GitHub
+$script:AppVersion = '4.0.1'   # bump this when you publish a new copy to GitHub
 $script:RepoUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/main/cs2tility.ps1'
 $script:IconUrl    = 'https://raw.githubusercontent.com/ranalli/cs2tility/refs/heads/main/vibrance.ico'
 $script:AppDir     = Join-Path $env:LOCALAPPDATA 'cs2tility'
@@ -1140,6 +1140,8 @@ function Update-Tooltip {
     try { Update-ShellStatus } catch { }
 }
 
+$script:IdlePollMs = 5000
+
 function Check-Apps {
     $apps = @($script:Config.Apps)
     $desired = $null   # vibrance % to apply, or $null = stock
@@ -1155,7 +1157,8 @@ function Check-Apps {
         $activePids = @{}
         $vibRunning = @{}   # PID -> vibrance level, for running apps whose Vibrance toggle is on
 
-        foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+        # Only look up the watched names instead of listing every process on the PC
+        foreach ($p in @($appMap.Keys | ForEach-Object { [System.Diagnostics.Process]::GetProcessesByName($_) })) {
             try {
                 $pName = $p.ProcessName.ToLowerInvariant()
                 if ($appMap.ContainsKey($pName)) {
@@ -1229,6 +1232,13 @@ function Check-Apps {
     }
 
     try { Update-GameSession $gameNow } catch { Write-Log "Game session error: $($_.Exception.Message)" }
+
+    # Poll quickly while a watched app is running, slowly while idle
+    $wantMs = if ($gameNow -or $script:Active) { $script:PollMs } else { $script:IdlePollMs }
+    if ($script:Timer -and $script:Timer.Interval -ne $wantMs) {
+        $script:Timer.Interval = $wantMs
+        Write-Log "Polling every $([int]($wantMs / 1000)) s." 'Debug'
+    }
 }
 
 # ---------- Tray icon (created first so the window can reuse it) ----------
@@ -2949,7 +2959,7 @@ $list.Add_KeyDown({ if ($_.KeyCode -eq 'Delete') { & $removeAction } })
 
 # Closing the window just hides it; the app lives in the tray
 $form.Add_FormClosing({
-    if (-not $script:Exiting) { $_.Cancel = $true; $form.Hide() }
+    if (-not $script:Exiting) { $_.Cancel = $true; $form.Hide(); Trim-Memory }
 })
 
 # ---------- Exit / Settings / Uninstall ----------
@@ -3362,6 +3372,17 @@ public static class Win32Sys
     {
         return SystemParametersInfo(0x0004, 0, v, 0);
     }
+
+    [DllImport("psapi.dll")]
+    static extern bool EmptyWorkingSet(IntPtr process);
+
+    // Hands unused memory back to Windows (it is paged back in on demand)
+    public static void TrimMemory()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        EmptyWorkingSet(System.Diagnostics.Process.GetCurrentProcess().Handle);
+    }
 }
 
 public static class LatencyMonitor
@@ -3437,6 +3458,10 @@ try {
     $script:SysAvailable = $true
 } catch {
     Write-Log "Extra helpers could not be loaded (pointer setting and latency monitor are unavailable): $($_.Exception.Message)"
+}
+
+function Trim-Memory {
+    if ($script:SysAvailable) { try { [Win32Sys]::TrimMemory() } catch { } }
 }
 
 # ---------- Registry helpers ----------
@@ -4091,6 +4116,15 @@ function Initialize-Shell {
     $script:ShellReady = $true
     Show-Page 'Dashboard'
     Update-ShellStatus
+
+    # The 1-second refresh timers only run while the window is visible
+    $form.Add_VisibleChanged({
+        $vis = [bool]$form.Visible
+        try { $script:DashTimer.Enabled = $vis; $script:NetTimer.Enabled = $vis } catch { }
+        if ($vis -and $script:CurrentPage) { try { Show-Page $script:CurrentPage } catch { } }
+    })
+    $script:DashTimer.Enabled = [bool]$form.Visible
+    $script:NetTimer.Enabled = [bool]$form.Visible
 }
 
 # ---------- Dashboard ----------
@@ -5025,6 +5059,7 @@ Write-Log "Environment: PowerShell $($PSVersionTable.PSVersion), $([Environment]
 Invoke-FirstRun
 Check-Apps
 $script:Timer.Start()
+Trim-Memory
 
 # Optional silent update check shortly after startup (Settings > Check for updates at startup)
 if ([bool]$script:Config.AutoCheckUpdates) {
